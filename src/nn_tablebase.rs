@@ -5,9 +5,50 @@ use crate::piece::{Piece, Type};
 use crate::player::Player;
 use crate::tablebase::{generate_tablebase, PieceSet, TBBoard, TBMoveType, Tablebase};
 use crate::timer::Timer;
+use burn::module::Module;
+use burn::nn::loss::{CrossEntropyLossConfig, MseLoss, Reduction};
+use burn::optim::{AdamConfig, GradientsParams};
+use burn::tensor::{Device, Int, Tensor, TensorData};
 use log::info;
 use rand::{thread_rng, Rng};
-use tch::{nn::*, *};
+
+#[derive(Module, Debug)]
+struct PolicyNet {
+    body: NNBody,
+    policy_head: NNPolicyHead,
+}
+
+impl PolicyNet {
+    fn new(width: usize, height: usize, num_outputs: usize, device: &Device) -> Self {
+        Self {
+            body: NNBody::new(device),
+            policy_head: NNPolicyHead::new(width, height, num_outputs, device),
+        }
+    }
+
+    fn forward(&self, xs: Tensor<4>) -> Tensor<2> {
+        self.policy_head.forward(self.body.forward(xs))
+    }
+}
+
+#[derive(Module, Debug)]
+struct ValueNet {
+    body: NNBody,
+    value_head: NNValueHead,
+}
+
+impl ValueNet {
+    fn new(width: usize, height: usize, device: &Device) -> Self {
+        Self {
+            body: NNBody::new(device),
+            value_head: NNValueHead::new(width, height, device),
+        }
+    }
+
+    fn forward(&self, xs: Tensor<4>) -> Tensor<1> {
+        self.value_head.forward(self.body.forward(xs))
+    }
+}
 
 fn tablebase<const W: usize, const H: usize>() -> Tablebase<W, H> {
     use Player::*;
@@ -78,10 +119,11 @@ fn tb_result<const W: usize, const H: usize>(b: &TBBoard<W, H>, tb: &Tablebase<W
 fn tb_results_to_tensor_policy<const W: usize, const H: usize>(
     boards: &[TBBoard<W, H>],
     tb: &Tablebase<W, H>,
-    dev: Device,
-) -> Tensor {
-    let ts = boards.iter().map(|b| tb_result(b, tb)).collect::<Vec<_>>();
-    Tensor::from_slice(&ts).to_device(dev)
+    device: &Device,
+) -> Tensor<1, Int> {
+    let ts: Vec<i64> = boards.iter().map(|b| tb_result(b, tb)).collect();
+    let len = ts.len();
+    Tensor::from_data(TensorData::new(ts, [len]), device)
 }
 
 fn tb_result2<const W: usize, const H: usize>(b: &TBBoard<W, H>, tb: &Tablebase<W, H>) -> f32 {
@@ -99,10 +141,11 @@ fn tb_result2<const W: usize, const H: usize>(b: &TBBoard<W, H>, tb: &Tablebase<
 fn tb_results_to_tensor_value<const W: usize, const H: usize>(
     boards: &[TBBoard<W, H>],
     tb: &Tablebase<W, H>,
-    dev: Device,
-) -> Tensor {
-    let ts = boards.iter().map(|b| tb_result2(b, tb)).collect::<Vec<_>>();
-    Tensor::from_slice(&ts).to_device(dev)
+    device: &Device,
+) -> Tensor<1> {
+    let ts: Vec<f32> = boards.iter().map(|b| tb_result2(b, tb)).collect();
+    let len = ts.len();
+    Tensor::from_data(TensorData::new(ts, [len]), device)
 }
 
 pub fn train_nn_tablebase_policy<const W: usize, const H: usize>(
@@ -110,24 +153,23 @@ pub fn train_nn_tablebase_policy<const W: usize, const H: usize>(
     num_boards_per_epoch: usize,
     num_boards_to_evaluate: usize,
 ) {
-    let dev = Device::cuda_if_available();
-    let mut vs = VarStore::new(dev);
-    vs.set_kind(Kind::Float);
+    let device = Device::flex();
+    let train_device = device.clone().autodiff();
 
     let tb = tablebase::<W, H>();
 
-    let body = NNBody::new(&vs);
-    let policy_head = NNPolicyHead::new(&vs, W as i64, H as i64, 3);
-    let mut opt = nn::Adam::default().build(&vs, 0.001).unwrap();
+    let mut model = PolicyNet::new(W, H, 3, &train_device);
+    let mut optim = AdamConfig::new().init();
+    let loss_fn = CrossEntropyLossConfig::new().init(&train_device);
 
     let (evaluate_xs, evaluate_targets) = {
-        let mut evaluate_boards = Vec::new();
+        let mut evaluate_boards = Vec::with_capacity(num_boards_to_evaluate);
         for _ in 0..num_boards_to_evaluate {
             evaluate_boards.push(rand_board_for_tablebase());
         }
         (
-            boards_to_tensor(&evaluate_boards, Player::White, dev),
-            tb_results_to_tensor_policy(&evaluate_boards, &tb, dev),
+            boards_to_tensor(evaluate_boards.iter().map(|b| (b, Player::White)), &device),
+            tb_results_to_tensor_policy(&evaluate_boards, &tb, &device),
         )
     };
 
@@ -135,27 +177,28 @@ pub fn train_nn_tablebase_policy<const W: usize, const H: usize>(
         let timer = Timer::new();
         // train
         {
-            let mut boards = Vec::new();
+            let mut boards = Vec::with_capacity(num_boards_per_epoch);
             for _ in 0..num_boards_per_epoch {
                 boards.push(rand_board_for_tablebase());
             }
-            let xs = boards_to_tensor(&boards, Player::White, dev);
-            let targets = tb_results_to_tensor_policy(&boards, &tb, dev);
+            let xs = boards_to_tensor(boards.iter().map(|b| (b, Player::White)), &train_device);
+            let targets = tb_results_to_tensor_policy(&boards, &tb, &train_device);
 
-            let loss = policy_head
-                .forward_t(&body.forward_t(&xs, true), true)
-                .cross_entropy_for_logits(&targets);
-            opt.backward_step(&loss);
+            let loss = loss_fn.forward(model.forward(xs), targets);
+            let grads = loss.backward();
+            let grads = GradientsParams::from_grads(grads, &model);
+            model = optim.step(0.001, model, grads);
         }
 
         // evaluate
         {
-            let acc = policy_head.batch_accuracy_for_logits(
-                &body.forward_t(&evaluate_xs, false),
-                &evaluate_targets,
-                dev,
-                evaluate_targets.size1().unwrap(),
-            );
+            let logits = model.valid().forward(evaluate_xs.clone());
+            let preds = logits.argmax(1).reshape([num_boards_to_evaluate]);
+            let acc: f32 = preds
+                .equal(evaluate_targets.clone())
+                .float()
+                .mean()
+                .into_scalar();
             let elapsed = timer.elapsed();
             info!("epoch {epoch}: accuracy {acc:.3} ({elapsed:?})");
         }
@@ -167,24 +210,22 @@ pub fn train_nn_tablebase_value<const W: usize, const H: usize>(
     num_boards_per_epoch: usize,
     num_boards_to_evaluate: usize,
 ) {
-    let dev = Device::cuda_if_available();
-    let mut vs = VarStore::new(dev);
-    vs.set_kind(Kind::Float);
+    let device = Device::flex();
+    let train_device = device.clone().autodiff();
 
     let tb = tablebase::<W, H>();
 
-    let body = NNBody::new(&vs);
-    let value_head = NNValueHead::new(&vs, W as i64, H as i64);
-    let mut opt = nn::Adam::default().build(&vs, 0.001).unwrap();
+    let mut model = ValueNet::new(W, H, &train_device);
+    let mut optim = AdamConfig::new().init();
 
     let (evaluate_xs, evaluate_targets) = {
-        let mut evaluate_boards = Vec::new();
+        let mut evaluate_boards = Vec::with_capacity(num_boards_to_evaluate);
         for _ in 0..num_boards_to_evaluate {
             evaluate_boards.push(rand_board_for_tablebase());
         }
         (
-            boards_to_tensor(&evaluate_boards, Player::White, dev),
-            tb_results_to_tensor_value(&evaluate_boards, &tb, dev),
+            boards_to_tensor(evaluate_boards.iter().map(|b| (b, Player::White)), &device),
+            tb_results_to_tensor_value(&evaluate_boards, &tb, &device),
         )
     };
 
@@ -192,26 +233,28 @@ pub fn train_nn_tablebase_value<const W: usize, const H: usize>(
         let timer = Timer::new();
         // train
         {
-            let mut boards = Vec::new();
+            let mut boards = Vec::with_capacity(num_boards_per_epoch);
             for _ in 0..num_boards_per_epoch {
                 boards.push(rand_board_for_tablebase());
             }
-            let xs = boards_to_tensor(&boards, Player::White, dev);
-            let targets = tb_results_to_tensor_value(&boards, &tb, dev);
+            let xs = boards_to_tensor(boards.iter().map(|b| (b, Player::White)), &train_device);
+            let targets = tb_results_to_tensor_value(&boards, &tb, &train_device);
 
-            let loss = value_head
-                .forward_t(&body.forward_t(&xs, true), true)
-                .mse_loss(&targets, Reduction::Mean);
-
-            opt.backward_step(&loss);
+            let loss = MseLoss::new().forward(model.forward(xs), targets, Reduction::Mean);
+            let grads = loss.backward();
+            let grads = GradientsParams::from_grads(grads, &model);
+            model = optim.step(0.001, model, grads);
         }
 
         // evaluate
         {
-            let error = value_head
-                .forward_t(&body.forward_t(&evaluate_xs, false), false)
-                .mse_loss(&evaluate_targets, Reduction::Mean)
-                .double_value(&[]);
+            let error: f32 = MseLoss::new()
+                .forward(
+                    model.valid().forward(evaluate_xs.clone()),
+                    evaluate_targets.clone(),
+                    Reduction::Mean,
+                )
+                .into_scalar();
             let elapsed = timer.elapsed();
             info!("epoch {epoch:3}: error {error:.3} ({elapsed:?})");
         }

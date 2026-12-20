@@ -1011,7 +1011,7 @@ mod tests {
 
     #[test]
     fn test_castle() {
-        fn test<T: Board>() {
+        fn test() {
             let board = BoardSquare::<8, 8>::with_pieces(&[
                 (Coord::new(0, 0), Piece::new(White, Rook)),
                 (Coord::new(7, 0), Piece::new(White, Rook)),
@@ -1085,8 +1085,7 @@ mod tests {
                 assert!(board.get(Coord::new(1, 0)).is_none());
             }
         }
-        test::<BoardSquare<8, 8>>();
-        test::<BoardPiece<8, 8, 4>>();
+        test();
     }
     #[test]
     fn test_board_square_to_piece() {

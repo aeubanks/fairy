@@ -1,10 +1,16 @@
 use crate::board::{presets, Board, BoardSquare, Move};
 use crate::coord::Coord;
 use crate::moves;
-use crate::nn::{board_to_tensor, NNBody, NNPolicyHead, NNValueHead};
+use crate::nn::{boards_to_tensor, PolicyValueNet};
 use crate::piece::Type;
 use crate::player::Player;
 use crate::timer::Timer;
+use burn::module::Module;
+use burn::nn::loss::{MseLoss, Reduction};
+use burn::optim::{GradientsParams, SgdConfig};
+use burn::store::{BurnpackStore, ModuleSnapshot};
+use burn::tensor::activation;
+use burn::tensor::{Device, Tensor, TensorData};
 use derive_enum::EnumFrom;
 use log::info;
 use rand::{thread_rng, Rng};
@@ -13,7 +19,6 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tch::{nn::*, *};
 
 fn all_possible_moves(width: i8, height: i8) -> Vec<Move> {
     let offsets = {
@@ -171,6 +176,7 @@ struct MctsExample<const W: usize, const H: usize> {
     reward: f32,
 }
 
+#[derive(Clone)]
 struct MctsParams {
     exploration_factor: f32,
     learning_rate: f64,
@@ -201,6 +207,7 @@ impl MctsParams {
     }
 }
 
+#[derive(Clone)]
 struct Mcts<const W: usize, const H: usize> {
     all_possible_moves: Vec<Move>,
     all_possible_moves_idx: FxHashMap<Move, usize>,
@@ -208,29 +215,27 @@ struct Mcts<const W: usize, const H: usize> {
     learning_rate: f64,
     num_rollouts_per_state: usize,
     num_games_per_epoch: usize,
-    nn_body: NNBody,
-    nn_policy_head: NNPolicyHead,
-    nn_value_head: NNValueHead,
-    dev: Device,
-    var_store: VarStore,
+    model: PolicyValueNet,
+    device: Device,
 }
 
 const MAX_DEPTH: usize = 200;
 
 impl<const W: usize, const H: usize> Mcts<W, H> {
-    fn new(dev: Device) -> Self {
-        Self::with_params(dev, MctsParams::default())
+    #[cfg(test)]
+    fn new(device: Device) -> Self {
+        Self::with_params(device, MctsParams::default())
     }
 
-    fn with_params(dev: Device, params: MctsParams) -> Self {
+    fn with_params(device: Device, params: MctsParams) -> Self {
         let all_possible_moves = all_possible_moves(W as i8, H as i8);
         let mut all_possible_moves_idx = FxHashMap::default();
         for (i, &m) in all_possible_moves.iter().enumerate() {
             all_possible_moves_idx.insert(m, i);
         }
         let num_moves = all_possible_moves.len();
-
-        let var_store = VarStore::new(dev);
+        let train_device = device.clone().autodiff();
+        let model = PolicyValueNet::new(W, H, num_moves, &train_device);
 
         Self {
             all_possible_moves,
@@ -239,29 +244,19 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             learning_rate: params.learning_rate,
             num_games_per_epoch: params.num_games_per_epoch,
             num_rollouts_per_state: params.num_rollouts_per_state,
-            nn_body: NNBody::new(&var_store),
-            nn_policy_head: NNPolicyHead::new(&var_store, W as i64, H as i64, num_moves as i64),
-            nn_value_head: NNValueHead::new(&var_store, W as i64, H as i64),
-            dev,
-            var_store,
+            model,
+            device,
         }
     }
 
-    fn save_vars<T: AsRef<Path>>(&self, p: T) {
-        self.var_store.save(p).unwrap()
+    fn save_vars(&self, p: impl AsRef<Path>) {
+        let mut store = BurnpackStore::from_file(p.as_ref()).overwrite(true);
+        self.model.save_into(&mut store).unwrap();
     }
 
-    fn load_vars<T: AsRef<Path>>(&mut self, p: T) {
-        self.var_store.load(p).unwrap()
-    }
-}
-
-impl<const W: usize, const H: usize> Clone for Mcts<W, H> {
-    fn clone(&self) -> Self {
-        let mut ret = Self::new(self.dev);
-        ret.var_store.copy(&self.var_store).unwrap();
-
-        ret
+    fn load_vars(&mut self, p: impl AsRef<Path>) {
+        let mut store = BurnpackStore::from_file(p.as_ref());
+        self.model.load_from(&mut store).unwrap();
     }
 }
 
@@ -284,53 +279,34 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         if states.is_empty() {
             return vec![];
         }
-        let xs = Tensor::stack(
-            &states
-                .iter()
-                .map(|s| board_to_tensor(&s.board, s.player, self.dev))
-                .collect::<Vec<_>>(),
-            0,
-        );
+        let xs = boards_to_tensor(states.iter().map(|s| (&s.board, s.player)), &self.device);
 
-        let bt = self.nn_body.forward_t(&xs, false);
-        let pt = self.nn_policy_head.forward_t(&bt, false);
-        let vt = self.nn_value_head.forward_t(&bt, false);
+        let (pt, vt) = self.model.valid().forward(xs);
 
-        assert_eq!(vt.size1().unwrap() as usize, states.len());
-        assert_eq!(pt.size2().unwrap().0 as usize, states.len());
-        let policy_len = pt.size2().unwrap().1 as usize;
-        let mut probs: Vec<f32> = vec![0.0; policy_len];
+        let [v_batch] = vt.dims();
+        let [p_batch, policy_len] = pt.dims();
+        assert_eq!(v_batch, states.len());
+        assert_eq!(p_batch, states.len());
+
+        let values = vt.into_data().try_to_vec::<f32>().unwrap();
+        let probs = activation::softmax(pt, 1)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+
         states
             .iter()
-            .enumerate()
-            .map(|(i, state)| {
-                pt.softmax(-1, Kind::Float)
-                    .i(i as i64)
-                    .copy_data(&mut probs, policy_len);
-                (
-                    vt.double_value(&[i as i64]) as f32,
-                    move_probabilities(&probs, &self.all_possible_moves, state),
-                )
-            })
+            .zip(values)
+            .zip(probs.chunks_exact(policy_len))
+            .map(|((state, v), p)| (v, move_probabilities(p, &self.all_possible_moves, state)))
             .collect()
-    }
-
-    fn policy_to_training_data(&self, policy: &FxHashMap<Move, f32>) -> Tensor {
-        let t = Tensor::zeros(
-            self.all_possible_moves.len() as i64,
-            (Kind::Float, self.dev),
-        );
-        for (m, &p) in policy {
-            let _ = t.i(self.all_possible_moves_idx[m] as i64).fill_(p as f64);
-        }
-        t
     }
 
     // (board, vs, ps)
     fn examples_to_training_data(
         &self,
         examples: &[MctsExample<W, H>],
-    ) -> (Tensor, Tensor, Tensor) {
+    ) -> (Tensor<4>, Tensor<1>, Tensor<2>) {
         #[cfg(debug_assertions)]
         for e in examples {
             assert!(e.reward.is_finite());
@@ -338,22 +314,30 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                 assert!(p.is_finite());
             }
         }
-        let boards = examples
-            .iter()
-            .map(|e| board_to_tensor(&e.state.board, e.state.player, self.dev))
-            .collect::<Vec<_>>();
+        let train_device = self.device.clone().autodiff();
+        let boards = boards_to_tensor(
+            examples.iter().map(|e| (&e.state.board, e.state.player)),
+            &train_device,
+        );
 
-        let vs = examples.iter().map(|e| e.reward).collect::<Vec<_>>();
-
-        let ps = examples
-            .iter()
-            .map(|e| self.policy_to_training_data(&e.policy))
-            .collect::<Vec<_>>();
+        let num_examples = examples.len();
+        let num_moves = self.all_possible_moves.len();
+        let vs: Vec<f32> = examples.iter().map(|e| e.reward).collect();
+        let mut ps = vec![0.0f32; num_examples * num_moves];
+        for (i, e) in examples.iter().enumerate() {
+            let row = &mut ps[i * num_moves..(i + 1) * num_moves];
+            for (m, &p) in &e.policy {
+                row[self.all_possible_moves_idx[m]] = p;
+            }
+        }
 
         (
-            Tensor::stack(&boards, 0),
-            Tensor::from_slice(&vs).to_device(self.dev),
-            Tensor::stack(&ps, 0),
+            boards,
+            Tensor::from_data(TensorData::new(vs, [num_examples]), &train_device),
+            Tensor::from_data(
+                TensorData::new(ps, [num_examples, num_moves]),
+                &train_device,
+            ),
         )
     }
 
@@ -386,7 +370,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         for ((v, policy), m) in self
             .value_and_policy(&states_to_eval)
             .into_iter()
-            .zip(moves_to_eval.into_iter())
+            .zip(moves_to_eval)
         {
             children.insert(
                 m,
@@ -554,7 +538,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         examples
     }
 
-    fn train(&mut self, starting_state: &BoardState<W, H>) -> TrainingStats {
+    fn train(mut self, starting_state: &BoardState<W, H>) -> (Self, TrainingStats) {
         let mut examples = Vec::default();
         for g in 0..self.num_games_per_epoch {
             info!("game {g}/{}", self.num_games_per_epoch);
@@ -576,30 +560,33 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         }
         let (xs, target_vs, target_ps) = self.examples_to_training_data(&examples);
 
-        let bt = self.nn_body.forward_t(&xs, true);
-        let ps = self.nn_policy_head.forward_t(&bt, true);
-        let vs = self.nn_value_head.forward_t(&bt, true);
-        let vs_loss = vs.mse_loss(&target_vs, Reduction::Mean);
-        let ps_loss = ps.cross_entropy_loss::<Tensor>(&target_ps, None, Reduction::Mean, -100, 0.0);
-        let value_loss = vs_loss.double_value(&[]);
-        let policy_loss = ps_loss.double_value(&[]);
+        let (ps, vs) = self.model.forward(xs);
+        let vs_loss = MseLoss::new().forward(vs, target_vs, Reduction::Mean);
+        let ps_loss = -(target_ps * activation::log_softmax(ps, 1))
+            .sum_dim(1)
+            .mean();
+        let value_loss = vs_loss.clone().into_scalar::<f32>() as f64;
+        let policy_loss = ps_loss.clone().into_scalar::<f32>() as f64;
 
         // weight value loss more
         // value loss tends to be order of 0.1
         // policy loss tends to be order of 5
-        let loss = 10 * vs_loss + ps_loss;
-        let mut opt = nn::Sgd::default()
-            .build(&self.var_store, self.learning_rate)
-            .unwrap();
-        opt.backward_step(&loss);
+        let loss = vs_loss.mul_scalar(10.0) + ps_loss;
+        let grads = loss.backward();
+        let grads = GradientsParams::from_grads(grads, &self.model);
+        let mut optim = SgdConfig::new().init();
+        self.model = optim.step(self.learning_rate, self.model, grads);
 
-        TrainingStats {
-            num_zero_examples,
-            num_pos_one_examples,
-            num_neg_one_examples,
-            value_loss,
-            policy_loss,
-        }
+        (
+            self,
+            TrainingStats {
+                num_zero_examples,
+                num_pos_one_examples,
+                num_neg_one_examples,
+                value_loss,
+                policy_loss,
+            },
+        )
     }
 }
 
@@ -627,14 +614,14 @@ pub fn train_ai(
         player: Player::White,
     };
 
-    let dev = Device::cuda_if_available();
+    let device = Device::flex();
     let params = MctsParams {
         exploration_factor,
         learning_rate,
         num_games_per_epoch,
         num_rollouts_per_state,
     };
-    let mut mcts = Mcts::with_params(dev, params);
+    let mut mcts = Mcts::with_params(device, params);
     if let Some(load) = &load_vars_path {
         info!("loading weights from {load:?}");
         mcts.load_vars(load);
@@ -644,7 +631,8 @@ pub fn train_ai(
 
         let timer = Timer::new();
         let prev = mcts.clone();
-        let stats = mcts.train(&state);
+        let (trained, stats) = mcts.train(&state);
+        mcts = trained;
 
         info!("num examples with reward  0.0: {}", stats.num_zero_examples);
         info!(
@@ -690,7 +678,7 @@ pub fn train_ai(
     let mut node = mcts.create_root_node(&state);
     loop {
         println!("move {}", visited.len());
-        println!("{:?}", &state.board);
+        println!("{:?}", state.board);
         if let Some(res) = state.game_result(&visited) {
             match res {
                 GameResult::Draw => println!("draw"),
@@ -732,7 +720,7 @@ mod tests {
             player: Player::White,
         };
 
-        let dev = Device::Cpu;
+        let dev = Device::flex();
         let mcts = Mcts::new(dev);
         let examples = mcts.get_examples(&state);
         assert_eq!(examples.len(), 1);
@@ -759,7 +747,7 @@ mod tests {
             player: Player::White,
         };
 
-        let dev = Device::Cpu;
+        let dev = Device::flex();
         let mcts = Mcts::new(dev);
         let examples = mcts.get_examples(&state);
         assert_eq!(examples.len(), 2);
@@ -798,7 +786,7 @@ mod tests {
             player: Player::White,
         };
 
-        let dev = Device::Cpu;
+        let dev = Device::flex();
         let mcts = Mcts::new(dev);
         let examples = mcts.get_examples(&state);
         assert_eq!(examples.len(), 4);
@@ -814,7 +802,7 @@ mod tests {
             player: Player::White,
         };
 
-        let dev = Device::Cpu;
+        let dev = Device::flex();
         let mcts = Mcts::with_params(dev, MctsParams::for_testing());
         let examples = mcts.get_examples(&state);
         assert!(examples.len() > 4);
@@ -840,25 +828,25 @@ mod tests {
     fn test_value_policy() {
         let board = presets::los_alamos();
 
-        let dev = Device::Cpu;
+        let dev = Device::flex();
         let mcts = Mcts::new(dev);
         let (v, p) = mcts.value_and_policy_one(&BoardState {
             board,
             player: Player::White,
         });
-        assert!(v >= -1.0 && v <= 1.0);
+        assert!((-1.0..=1.0).contains(&v));
         let prob_sum = p.iter().fold(0.0, |total, (_, &p)| total + p);
         assert!(prob_sum > 0.99 && prob_sum < 1.01);
     }
 
     #[test]
     fn test_mcts_clone() {
-        let dev = Device::Cpu;
+        let dev = Device::flex();
         let state = BoardState {
             board: presets::mini(),
             player: Player::White,
         };
-        let mcts1 = Mcts::new(dev);
+        let mcts1 = Mcts::new(dev.clone());
         let mcts2 = Mcts::new(dev);
         let mcts_clone = mcts1.clone();
         let (v1, _) = mcts1.value_and_policy_one(&state);
@@ -870,7 +858,7 @@ mod tests {
 
     #[test]
     fn test_mcts_white_black() {
-        let dev = Device::Cpu;
+        let dev = Device::flex();
         let mcts = Mcts::new(dev);
         let (v1, _) = mcts.value_and_policy_one(&BoardState {
             board: presets::mini(),
@@ -885,7 +873,7 @@ mod tests {
 
     #[test]
     fn test_obvious_best_move() {
-        let dev = Device::Cpu;
+        let dev = Device::flex();
         let mcts = Mcts::with_params(dev, MctsParams::for_testing());
         let state = BoardState {
             board: BoardSquare::<2, 2>::with_pieces(&[
@@ -906,5 +894,68 @@ mod tests {
                 to: Coord::new(1, 1)
             }
         );
+    }
+
+    #[test]
+    fn test_mcts_train_smoke() {
+        let board = BoardSquare::<1, 3>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+            (Coord::new(0, 2), Piece::new(Player::Black, Type::King)),
+        ]);
+        let state = BoardState {
+            board,
+            player: Player::White,
+        };
+        let params = MctsParams {
+            num_games_per_epoch: 1,
+            num_rollouts_per_state: 4,
+            ..MctsParams::for_testing()
+        };
+        let mcts = Mcts::with_params(Device::flex(), params);
+        let (before_v, _) = mcts.value_and_policy_one(&state);
+        let (trained, stats) = mcts.train(&state);
+        assert_eq!(stats.num_pos_one_examples, 1);
+        assert_eq!(stats.num_neg_one_examples, 1);
+        assert_eq!(stats.num_zero_examples, 0);
+        assert!(stats.value_loss.is_finite());
+        assert!(stats.policy_loss.is_finite());
+        let (after_v, _) = trained.value_and_policy_one(&state);
+        assert!((-1.0..=1.0).contains(&after_v));
+        assert_ne!(before_v, after_v);
+    }
+
+    #[test]
+    fn test_mcts_save_load_vars() {
+        struct TempFileGuard(PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let state = BoardState {
+            board: presets::mini(),
+            player: Player::White,
+        };
+        let device = Device::flex();
+        let mcts1 = Mcts::new(device.clone());
+        let mut mcts2 = Mcts::new(device);
+
+        let (v1, p1) = mcts1.value_and_policy_one(&state);
+        let (v2, _) = mcts2.value_and_policy_one(&state);
+        assert_ne!(v1, v2);
+
+        let guard = TempFileGuard(std::env::temp_dir().join(format!(
+            "fairy_mcts_save_load_{}_{}.bpk",
+            std::process::id(),
+            thread_rng().gen::<u64>()
+        )));
+        mcts2.save_vars(&guard.0);
+        mcts1.save_vars(&guard.0);
+        mcts2.load_vars(&guard.0);
+
+        let (v_loaded, p_loaded) = mcts2.value_and_policy_one(&state);
+        assert_eq!(v1, v_loaded);
+        assert_eq!(p1, p_loaded);
     }
 }

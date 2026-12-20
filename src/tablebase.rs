@@ -1715,15 +1715,15 @@ mod tests {
             );
         }
         {
-            let s = calculate_piece_sets(&[kk.clone()]);
-            assert_sets_equal(s, &[kk.clone()]);
+            let s = calculate_piece_sets(std::slice::from_ref(&kk));
+            assert_sets_equal(s, std::slice::from_ref(&kk));
         }
         {
-            let s = calculate_piece_sets(&[kqk.clone()]);
+            let s = calculate_piece_sets(std::slice::from_ref(&kqk));
             assert_sets_equal(s, &[kk.clone(), kqk.clone()]);
         }
         {
-            let s = calculate_piece_sets(&[kkq.clone()]);
+            let s = calculate_piece_sets(std::slice::from_ref(&kkq));
             assert_sets_equal(s, &[kk.clone(), kkq.clone()]);
         }
         {
@@ -1731,19 +1731,19 @@ mod tests {
             assert_sets_equal(s, &[kk.clone(), kkq.clone(), kqk.clone()]);
         }
         {
-            let s = calculate_piece_sets(&[kpk.clone()]);
+            let s = calculate_piece_sets(std::slice::from_ref(&kpk));
             assert_sets_equal(s, &[kk.clone(), kpk.clone(), kqk.clone()]);
         }
         {
-            let s = calculate_piece_sets(&[bk.clone()]);
-            assert_sets_equal(s, &[bk.clone()]);
+            let s = calculate_piece_sets(std::slice::from_ref(&bk));
+            assert_sets_equal(s, std::slice::from_ref(&bk));
         }
         {
-            let s = calculate_piece_sets(&[bbk.clone()]);
+            let s = calculate_piece_sets(std::slice::from_ref(&bbk));
             assert_sets_equal(s, &[bk.clone(), bbk.clone()]);
         }
         {
-            let s = calculate_piece_sets(&[kpkr.clone()]);
+            let s = calculate_piece_sets(std::slice::from_ref(&kpkr));
             assert_sets_equal(
                 s,
                 &[
@@ -1919,7 +1919,7 @@ mod tests {
                     let r1 = tb1.result(player, &b).map(|(_, d)| d);
                     let r2 = tb2.result(player, &b).map(|(_, d)| d);
                     if r1 != r2 {
-                        println!("{:?}", &b);
+                        println!("{:?}", b);
                         println!("tb1: {:?}", tb1.result(player, &b));
                         println!("tb2: {:?}", tb2.result(player, &b));
                         panic!("result({:?}) mismatch", player);
@@ -1933,7 +1933,7 @@ mod tests {
     fn verify_all_three_piece_positions_forced_win(ty: Type) -> Tablebase<4, 4> {
         let set = PieceSet::new(&[WK, BK, Piece::new(White, ty)]);
 
-        let tablebase = test_tablebase(&[set.clone()]);
+        let tablebase = test_tablebase(std::slice::from_ref(&set));
 
         for b in generate_all_boards::<4, 4>(&set) {
             let wd = tablebase.result(White, &b);
@@ -2046,7 +2046,7 @@ mod tests {
     fn test_kk() {
         fn test<const W: usize, const H: usize>() {
             let pieces = PieceSet::new(&[WK, BK]);
-            let tablebase = test_tablebase::<W, H>(&[pieces.clone()]);
+            let tablebase = test_tablebase::<W, H>(std::slice::from_ref(&pieces));
             // If white king couldn't capture on first move, no forced win.
             for b in generate_all_boards(&pieces) {
                 if is_under_attack(&b, b.king_coord(Black), Black) {
@@ -2102,7 +2102,7 @@ mod tests {
     #[test]
     fn test_kpk_rect() {
         let set = PieceSet::new(&[WK, BK, WP]);
-        test_tablebase::<5, 4>(&[set.clone()]);
+        test_tablebase::<5, 4>(std::slice::from_ref(&set));
         test_tablebase::<4, 5>(&[set]);
     }
 

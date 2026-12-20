@@ -1,12 +1,25 @@
 use crate::board::Board;
 use crate::piece::Type;
 use crate::player::Player;
-use tch::{nn::*, *};
+use burn::module::Module;
+use burn::nn::conv::{Conv2d, Conv2dConfig};
+use burn::nn::{BatchNorm, BatchNormConfig, Linear, LinearConfig, PaddingConfig2d};
+use burn::tensor::activation;
+use burn::tensor::{Device, Tensor, TensorData};
 
-const NUM_PLAYERS: i64 = 2;
-const NUM_PIECE_TYPES: i64 = 5;
+const NUM_PLAYERS: usize = 2;
+const NUM_PIECE_TYPES: usize = 5;
+const NUM_PLANES: usize = NUM_PLAYERS * NUM_PIECE_TYPES;
 
-fn piece_type_to_index(ty: Type) -> i64 {
+const BODY_NUM_FILTERS: usize = 32;
+const BODY_NUM_LAYERS: usize = 6;
+
+const VALUE_HEAD_NUM_FILTERS: usize = 1;
+const VALUE_HEAD_HIDDEN_LAYER_SIZE: usize = 64;
+
+const POLICY_HEAD_NUM_FILTERS: usize = 2;
+
+fn piece_type_to_index(ty: Type) -> usize {
     use Type::*;
     match ty {
         King => 0,
@@ -14,216 +27,238 @@ fn piece_type_to_index(ty: Type) -> i64 {
         Rook => 2,
         Knight => 3,
         Pawn => 4,
-        _ => unreachable!(),
+        Amazon | Empress | Cardinal | Nightrider | Bishop | Bojack | Ferz | Wazir | Dabbaba
+        | Alfil => unreachable!("unsupported piece type for NN encoding: {ty:?}"),
     }
 }
 
-pub fn board_to_tensor<B: Board>(original_board: &B, player: Player, dev: Device) -> Tensor {
+fn encode_board_into<T: Board>(original_board: &T, player: Player, buf: &mut [f32]) {
+    let width = original_board.width() as usize;
+    let height = original_board.height() as usize;
+    let plane_size = height * width;
+    debug_assert_eq!(buf.len(), NUM_PLANES * plane_size);
+
     let board = original_board.make_player_white(player);
-    let t = Tensor::zeros(
-        [
-            NUM_PLAYERS,
-            NUM_PIECE_TYPES,
-            board.height() as i64,
-            board.width() as i64,
-        ],
-        (Kind::Float, dev),
-    );
     board.foreach_piece(|p, c| {
-        let _ = t
-            .i((
-                p.player() as i64,
-                piece_type_to_index(p.ty()),
-                c.y as i64,
-                c.x as i64,
-            ))
-            .fill_(1);
+        let plane = p.player() as usize * NUM_PIECE_TYPES + piece_type_to_index(p.ty());
+        let idx = plane * plane_size + c.y as usize * width + c.x as usize;
+        buf[idx] = 1.0;
     });
-    t.reshape([
-        NUM_PLAYERS * NUM_PIECE_TYPES,
-        board.height() as i64,
-        board.width() as i64,
-    ])
 }
 
-pub fn boards_to_tensor<B: Board>(boards: &[B], player: Player, dev: Device) -> Tensor {
-    let ts = boards
-        .iter()
-        .map(|b| board_to_tensor(b, player, dev))
-        .collect::<Vec<_>>();
-    Tensor::stack(&ts, 0)
+#[cfg(test)]
+fn board_to_tensor<T: Board>(original_board: &T, player: Player, device: &Device) -> Tensor<3> {
+    let height = original_board.height() as usize;
+    let width = original_board.width() as usize;
+    let mut data = vec![0.0; NUM_PLANES * height * width];
+    encode_board_into(original_board, player, &mut data);
+    Tensor::from_data(TensorData::new(data, [NUM_PLANES, height, width]), device)
 }
 
-pub struct NNBody {
-    seqs: Vec<SequentialT>,
+pub(crate) fn boards_to_tensor<'a, T: Board + 'a>(
+    boards: impl IntoIterator<Item = (&'a T, Player)>,
+    device: &Device,
+) -> Tensor<4> {
+    let mut iter = boards.into_iter();
+    let (lower, _) = iter.size_hint();
+    let (first_board, first_player) = iter
+        .next()
+        .expect("boards_to_tensor requires at least one board");
+    let height = first_board.height() as usize;
+    let width = first_board.width() as usize;
+    let board_len = NUM_PLANES * height * width;
+
+    let mut data = Vec::with_capacity(lower.max(1) * board_len);
+    data.resize(board_len, 0.0);
+    encode_board_into(first_board, first_player, &mut data);
+    let mut count = 1;
+
+    for (board, player) in iter {
+        assert_eq!(
+            (board.height() as usize, board.width() as usize),
+            (height, width)
+        );
+        let start = data.len();
+        data.resize(start + board_len, 0.0);
+        encode_board_into(board, player, &mut data[start..]);
+        count += 1;
+    }
+
+    Tensor::from_data(
+        TensorData::new(data, [count, NUM_PLANES, height, width]),
+        device,
+    )
 }
 
-const BODY_NUM_FILTERS: i64 = 32;
-const BODY_NUM_LAYERS: i64 = 6;
+#[derive(Module, Debug)]
+struct ConvBlock {
+    conv: Conv2d,
+    batch_norm: BatchNorm,
+}
+
+impl ConvBlock {
+    fn new(
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: [usize; 2],
+        padding: PaddingConfig2d,
+        device: &Device,
+    ) -> Self {
+        let conv = Conv2dConfig::new([in_channels, out_channels], kernel_size)
+            .with_padding(padding)
+            .init(device);
+        let batch_norm = BatchNormConfig::new(out_channels).init(device);
+        Self { conv, batch_norm }
+    }
+
+    fn forward(&self, xs: Tensor<4>) -> Tensor<4> {
+        let x = self.conv.forward(xs);
+        let x = self.batch_norm.forward(x);
+        activation::relu(x)
+    }
+}
+
+#[derive(Module, Debug)]
+pub(crate) struct NNBody {
+    input_block: ConvBlock,
+    res_blocks: Vec<ConvBlock>,
+}
 
 impl NNBody {
-    pub fn new(vs: &VarStore) -> Self {
-        let mut conv_config = ConvConfigND::<[i64; 2]> {
-            padding: [1, 1],
-            ..Default::default()
-        };
-        conv_config.padding = [1, 1];
-
-        let mut seqs = Vec::new();
-
-        for i in 0..BODY_NUM_LAYERS {
-            let conv = conv(
-                vs.root().sub(format!("body-conv-{}", i)),
-                if i == 0 {
-                    NUM_PLAYERS * NUM_PIECE_TYPES
-                } else {
-                    BODY_NUM_FILTERS
-                },
-                BODY_NUM_FILTERS,
-                [3, 3],
-                conv_config,
-            );
-            let batch = batch_norm2d(
-                vs.root().sub(format!("body-batchnorm-{}", i)),
-                BODY_NUM_FILTERS,
-                Default::default(),
-            );
-            seqs.push(seq_t().add(conv).add(batch).add_fn(|t| t.relu()));
-        }
-
-        Self { seqs }
-    }
-}
-
-impl std::fmt::Debug for NNBody {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("NNBody")
-    }
-}
-
-impl tch::nn::ModuleT for NNBody {
-    fn forward_t(&self, xs: &Tensor, train: bool) -> Tensor {
-        self.seqs
-            .iter()
-            .skip(1)
-            .fold(self.seqs[0].forward_t(xs, train), |t, seq| {
-                seq.forward_t(&t, train) + t
+    pub(crate) fn new(device: &Device) -> Self {
+        let input_block = ConvBlock::new(
+            NUM_PLANES,
+            BODY_NUM_FILTERS,
+            [3, 3],
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            device,
+        );
+        let res_blocks = (1..BODY_NUM_LAYERS)
+            .map(|_| {
+                ConvBlock::new(
+                    BODY_NUM_FILTERS,
+                    BODY_NUM_FILTERS,
+                    [3, 3],
+                    PaddingConfig2d::Explicit(1, 1, 1, 1),
+                    device,
+                )
             })
+            .collect();
+        Self {
+            input_block,
+            res_blocks,
+        }
+    }
+
+    pub(crate) fn forward(&self, xs: Tensor<4>) -> Tensor<4> {
+        let mut x = self.input_block.forward(xs);
+        for block in &self.res_blocks {
+            x = block.forward(x.clone()) + x;
+        }
+        x
     }
 }
 
-pub struct NNValueHead {
-    seq: SequentialT,
+#[derive(Module, Debug)]
+pub(crate) struct NNValueHead {
+    conv_block: ConvBlock,
+    lin1: Linear,
+    lin2: Linear,
 }
-
-const VALUE_HEAD_NUM_FILTERS: i64 = 1;
-const VALUE_HEAD_HIDDEN_LAYER_SIZE: i64 = 64;
 
 impl NNValueHead {
-    pub fn new(vs: &VarStore, input_width: i64, input_height: i64) -> Self {
-        let conv = conv(
-            vs.root().sub("value-head-conv"),
+    pub(crate) fn new(input_width: usize, input_height: usize, device: &Device) -> Self {
+        let conv_block = ConvBlock::new(
             BODY_NUM_FILTERS,
             VALUE_HEAD_NUM_FILTERS,
             [1, 1],
-            Default::default(),
+            PaddingConfig2d::Valid,
+            device,
         );
-
-        let batch = batch_norm2d(
-            vs.root().sub("value-head-batchnorm"),
-            VALUE_HEAD_NUM_FILTERS,
-            Default::default(),
-        );
-
-        let lin1 = linear(
-            vs.root().sub("value-head-linear-1"),
+        let lin1 = LinearConfig::new(
             VALUE_HEAD_NUM_FILTERS * input_width * input_height,
             VALUE_HEAD_HIDDEN_LAYER_SIZE,
-            Default::default(),
-        );
-        let lin2 = linear(
-            vs.root().sub("value-head-linear-2"),
-            VALUE_HEAD_HIDDEN_LAYER_SIZE,
-            1,
-            Default::default(),
-        );
-
+        )
+        .init(device);
+        let lin2 = LinearConfig::new(VALUE_HEAD_HIDDEN_LAYER_SIZE, 1).init(device);
         Self {
-            seq: seq_t()
-                .add(conv)
-                .add(batch)
-                .add_fn(|t| t.relu())
-                .add_fn(|t| t.flat_view())
-                .add(lin1)
-                .add_fn(|t| t.relu())
-                .add(lin2)
-                .add_fn(|t| t.tanh())
-                .add_fn(|t| t.reshape(-1)),
+            conv_block,
+            lin1,
+            lin2,
         }
     }
-}
 
-impl std::fmt::Debug for NNValueHead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("NNValueHead")
+    pub(crate) fn forward(&self, xs: Tensor<4>) -> Tensor<1> {
+        let batch_size = xs.dims()[0];
+        let x = self.conv_block.forward(xs);
+        let x = x.flatten::<2>(1, 3);
+        let x = activation::relu(self.lin1.forward(x));
+        let x = activation::tanh(self.lin2.forward(x));
+        x.reshape([batch_size])
     }
 }
 
-impl tch::nn::ModuleT for NNValueHead {
-    fn forward_t(&self, xs: &Tensor, train: bool) -> Tensor {
-        self.seq.forward_t(xs, train)
-    }
+#[derive(Module, Debug)]
+pub(crate) struct NNPolicyHead {
+    conv_block: ConvBlock,
+    lin: Linear,
 }
-
-pub struct NNPolicyHead {
-    seq: SequentialT,
-}
-
-const POLICY_HEAD_NUM_FILTERS: i64 = 2;
 
 impl NNPolicyHead {
-    pub fn new(vs: &VarStore, input_width: i64, input_height: i64, num_outputs: i64) -> Self {
-        let conv = conv(
-            vs.root().sub("policy-head-conv"),
+    pub(crate) fn new(
+        input_width: usize,
+        input_height: usize,
+        num_outputs: usize,
+        device: &Device,
+    ) -> Self {
+        let conv_block = ConvBlock::new(
             BODY_NUM_FILTERS,
             POLICY_HEAD_NUM_FILTERS,
             [1, 1],
-            Default::default(),
+            PaddingConfig2d::Valid,
+            device,
         );
-
-        let batch = batch_norm2d(
-            vs.root().sub("policy-head-batchnorm"),
-            2,
-            Default::default(),
-        );
-
-        let lin = linear(
-            vs.root().sub("policy-head-linear"),
+        let lin = LinearConfig::new(
             POLICY_HEAD_NUM_FILTERS * input_width * input_height,
             num_outputs,
-            Default::default(),
-        );
+        )
+        .init(device);
+        Self { conv_block, lin }
+    }
 
+    pub(crate) fn forward(&self, xs: Tensor<4>) -> Tensor<2> {
+        let x = self.conv_block.forward(xs);
+        let x = x.flatten::<2>(1, 3);
+        self.lin.forward(x)
+    }
+}
+
+#[derive(Module, Debug)]
+pub(crate) struct PolicyValueNet {
+    body: NNBody,
+    policy_head: NNPolicyHead,
+    value_head: NNValueHead,
+}
+
+impl PolicyValueNet {
+    pub(crate) fn new(
+        input_width: usize,
+        input_height: usize,
+        num_policy_outputs: usize,
+        device: &Device,
+    ) -> Self {
         Self {
-            seq: seq_t()
-                .add(conv)
-                .add(batch)
-                .add_fn(|t| t.relu())
-                .add_fn(|t| t.flat_view())
-                .add(lin),
+            body: NNBody::new(device),
+            policy_head: NNPolicyHead::new(input_width, input_height, num_policy_outputs, device),
+            value_head: NNValueHead::new(input_width, input_height, device),
         }
     }
-}
 
-impl std::fmt::Debug for NNPolicyHead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("NNPolicyHead")
-    }
-}
-
-impl tch::nn::ModuleT for NNPolicyHead {
-    fn forward_t(&self, xs: &Tensor, train: bool) -> Tensor {
-        self.seq.forward_t(xs, train)
+    pub(crate) fn forward(&self, xs: Tensor<4>) -> (Tensor<2>, Tensor<1>) {
+        let bt = self.body.forward(xs);
+        let ps = self.policy_head.forward(bt.clone());
+        let vs = self.value_head.forward(bt);
+        (ps, vs)
     }
 }
 
@@ -236,99 +271,107 @@ mod tests {
 
     use super::*;
 
-    fn board_tensor_val(t: &Tensor, player: Player, ty: Type, x: i64, y: i64) -> i64 {
-        t.int64_value(&[
-            match player {
-                Player::White => 0,
-                Player::Black => NUM_PIECE_TYPES,
-            } + piece_type_to_index(ty),
-            y,
-            x,
-        ])
+    fn board_tensor_val(t: &Tensor<3>, player: Player, ty: Type, x: usize, y: usize) -> f32 {
+        let plane = match player {
+            Player::White => 0,
+            Player::Black => NUM_PIECE_TYPES,
+        } + piece_type_to_index(ty);
+        let [_, height, width] = t.dims();
+        let data = t.to_data().try_to_vec::<f32>().unwrap();
+        data[plane * height * width + y * width + x]
     }
 
     #[test]
     fn test_board_to_tensor() {
-        let dev = Device::Cpu;
+        let dev = Device::flex();
         let board = presets::los_alamos();
-        let t = board_to_tensor(&board, Player::White, dev);
-        assert_eq!(t.size(), vec![10, 6, 6]);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 3, 0), 1);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::Queen, 2, 0), 1);
-        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 3, 0), 0);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 2, 0), 0);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::Queen, 3, 0), 0);
-        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 3, 5), 1);
+        let t = board_to_tensor(&board, Player::White, &dev);
+        assert_eq!(t.dims(), [10, 6, 6]);
+        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 3, 0), 1.0);
+        assert_eq!(board_tensor_val(&t, Player::White, Type::Queen, 2, 0), 1.0);
+        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 3, 0), 0.0);
+        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 2, 0), 0.0);
+        assert_eq!(board_tensor_val(&t, Player::White, Type::Queen, 3, 0), 0.0);
+        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 3, 5), 1.0);
     }
 
     #[test]
     fn test_board_to_tensor_size() {
-        let dev = Device::Cpu;
+        let dev = Device::flex();
         let board = BoardSquare::<6, 7>::default();
-        let t = board_to_tensor(&board, Player::White, dev);
-        assert_eq!(t.size(), vec![10, 7, 6]);
+        let t = board_to_tensor(&board, Player::White, &dev);
+        assert_eq!(t.dims(), [10, 7, 6]);
     }
 
     #[test]
     fn test_board_to_tensor_black() {
-        let dev = Device::Cpu;
+        let dev = Device::flex();
         let board = BoardSquare::<6, 6>::with_pieces(&[(
             Coord::new(1, 2),
             Piece::new(Player::Black, Type::King),
         )]);
-        let t = board_to_tensor(&board, Player::Black, dev);
-        assert_eq!(t.size(), vec![10, 6, 6]);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 1, 3), 1);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 1, 2), 0);
-        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 1, 2), 0);
-        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 1, 3), 0);
+        let t = board_to_tensor(&board, Player::Black, &dev);
+        assert_eq!(t.dims(), [10, 6, 6]);
+        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 1, 3), 1.0);
+        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 1, 2), 0.0);
+        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 1, 2), 0.0);
+        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 1, 3), 0.0);
     }
 
     #[test]
     fn test_boards_to_tensor() {
-        let dev = Device::Cpu;
-        let board1 = presets::los_alamos();
-        let board2 = BoardSquare::<6, 6>::default();
-        let board3 = presets::los_alamos();
+        let dev = Device::flex();
+        let boards = [
+            presets::los_alamos(),
+            BoardSquare::<6, 6>::default(),
+            presets::los_alamos(),
+        ];
 
-        let t = boards_to_tensor(&[board1, board2, board3], Player::White, dev);
-        assert_eq!(t.size(), vec![3, 10, 6, 6]);
+        let t = boards_to_tensor(boards.iter().map(|b| (b, Player::White)), &dev);
+        assert_eq!(t.dims(), [3, 10, 6, 6]);
+        let board_i = |i| t.clone().slice_dim(0, i..i + 1).reshape([NUM_PLANES, 6, 6]);
         assert_eq!(
-            board_tensor_val(&t.i(0), Player::White, Type::King, 3, 0),
-            1
+            board_tensor_val(&board_i(0), Player::White, Type::King, 3, 0),
+            1.0
         );
         assert_eq!(
-            board_tensor_val(&t.i(1), Player::White, Type::King, 3, 0),
-            0
+            board_tensor_val(&board_i(1), Player::White, Type::King, 3, 0),
+            0.0
         );
         assert_eq!(
-            board_tensor_val(&t.i(2), Player::White, Type::King, 3, 0),
-            1
+            board_tensor_val(&board_i(2), Player::White, Type::King, 3, 0),
+            1.0
         );
     }
 
     #[test]
     fn test_policy_head() {
-        let dev = Device::cuda_if_available();
-        let vs = VarStore::new(dev);
+        let dev = Device::flex();
         let boards = [presets::los_alamos(), Default::default()];
-        let xs = boards_to_tensor(&boards, Player::White, dev);
-        let body = NNBody::new(&vs);
-        let policy_head =
-            NNPolicyHead::new(&vs, boards[0].width() as i64, boards[0].height() as i64, 8);
-        let t = policy_head.forward_t(&body.forward_t(&xs, false), false);
-        assert_eq!(t.size2().unwrap(), (2, 8));
+        let xs = boards_to_tensor(boards.iter().map(|b| (b, Player::White)), &dev);
+        let body = NNBody::new(&dev);
+        let policy_head = NNPolicyHead::new(
+            boards[0].width() as usize,
+            boards[0].height() as usize,
+            8,
+            &dev,
+        );
+        let t = policy_head.forward(body.forward(xs));
+        assert_eq!(t.dims(), [2, 8]);
     }
 
     #[test]
     fn test_value_head() {
-        let dev = Device::cuda_if_available();
-        let vs = VarStore::new(dev);
+        let dev = Device::flex();
         let boards = [presets::los_alamos(), Default::default()];
-        let xs = boards_to_tensor(&boards, Player::White, dev);
-        let body = NNBody::new(&vs);
-        let value_head = NNValueHead::new(&vs, boards[0].width() as i64, boards[0].height() as i64);
-        let t = value_head.forward_t(&body.forward_t(&xs, false), false);
-        assert_eq!(t.size1().unwrap(), 2);
+        let xs = boards_to_tensor(boards.iter().map(|b| (b, Player::White)), &dev);
+        let body = NNBody::new(&dev);
+        let value_head = NNValueHead::new(
+            boards[0].width() as usize,
+            boards[0].height() as usize,
+            &dev,
+        );
+        let t = value_head.forward(body.forward(xs));
+        assert_eq!(t.dims(), [2]);
     }
 }
