@@ -354,6 +354,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         all_legal_moves: &[Move],
         visited: &FxHashSet<BoardState<W, H>>,
     ) -> FxHashMap<Move, MctsNode> {
+        debug_assert!(visited.contains(state));
         let mut children = FxHashMap::default();
         let mut states_to_eval = Vec::new();
         let mut moves_to_eval = Vec::new();
@@ -420,6 +421,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             MctsNodeType::Parent(parent) => {
                 let all_legal_moves = moves::all_legal_moves(&state.board, state.player);
                 let q = if parent.visited {
+                    assert!(visited.insert(state.clone()));
                     if parent.children.is_empty() {
                         parent.children =
                             self.expand_node_children(state, &all_legal_moves, visited);
@@ -436,13 +438,12 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                         .unwrap();
 
                     let next_state = state.make_move(best_move);
-                    visited.insert(state.clone());
                     let q = -self.perform_one_rollout(
                         parent.children.get_mut(&best_move).unwrap(),
                         &next_state,
                         visited,
                     );
-                    visited.remove(state);
+                    assert!(visited.remove(state));
                     q
                 } else {
                     parent.visited = true;
@@ -512,7 +513,6 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         let mut visited = FxHashSet::default();
         let mut node = self.create_root_node(&state);
         loop {
-            visited.insert(state.clone());
             // perform some rollouts from current depth
             for _ in 0..self.num_rollouts_per_state {
                 self.perform_one_rollout(&mut node, &state, &mut visited);
@@ -531,13 +531,15 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                 MctsNodeType::Parent(mut parent) => {
                     let improved_policy = Self::node_improved_policy(&parent);
                     let m = Self::random_move(&improved_policy, 0.5);
+                    let next_state = state.make_move(m);
                     examples.push(MctsExample {
                         state: state.clone(),
                         policy: improved_policy,
                         reward: f32::NAN,
                     });
+                    assert!(visited.insert(state));
                     node = parent.children.remove(&m).unwrap();
-                    state = state.make_move(m);
+                    state = next_state;
                 }
             }
         }
@@ -699,7 +701,7 @@ pub fn train_ai(
             mcts.perform_one_rollout(&mut node, &state, &mut visited);
         }
         let m = mcts.best_move(&node);
-        visited.insert(state.clone());
+        assert!(visited.insert(state.clone()));
         state = state.make_move(m);
         node = match node.ty {
             MctsNodeType::Leaf(_) => panic!("evaluating leaf node?"),
@@ -779,18 +781,22 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_get_examples_immediate_draw_repetition() {
+    fn forced_cycle_state() -> BoardState<1, 6> {
         let board = BoardSquare::<1, 6>::with_pieces(&[
             (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
             (Coord::new(0, 2), Piece::new(Player::White, Type::Knight)),
             (Coord::new(0, 3), Piece::new(Player::Black, Type::Knight)),
             (Coord::new(0, 5), Piece::new(Player::Black, Type::King)),
         ]);
-        let state = BoardState {
+        BoardState {
             board,
             player: Player::White,
-        };
+        }
+    }
+
+    #[test]
+    fn test_get_examples_immediate_draw_repetition() {
+        let state = forced_cycle_state();
 
         let dev = Device::flex();
         let mcts = Mcts::new(dev);
@@ -799,6 +805,67 @@ mod tests {
         for e in examples {
             assert_eq!(e.reward, 0.0);
         }
+    }
+
+    #[test]
+    fn test_get_examples_draw_repetition_beyond_rollout_depth() {
+        let state = forced_cycle_state();
+        let params = MctsParams {
+            num_rollouts_per_state: 3,
+            ..MctsParams::for_testing()
+        };
+        let mcts = Mcts::with_params(Device::flex(), params);
+        let examples = mcts.get_examples(&state);
+        assert_eq!(examples.len(), 4);
+        for e in examples {
+            assert_eq!(e.reward, 0.0);
+        }
+    }
+
+    #[test]
+    fn test_perform_one_rollout_counts_current_state_toward_max_depth() {
+        let state = BoardState {
+            board: BoardSquare::<3, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let mut visited = FxHashSet::default();
+        for mask in 1..MAX_DEPTH {
+            let mut board = BoardSquare::<3, 3>::default();
+            for sq in 0..9 {
+                if (mask & (1 << sq)) != 0 {
+                    board.add_piece(
+                        Coord::new((sq % 3) as i8, (sq / 3) as i8),
+                        Piece::new(Player::White, Type::Pawn),
+                    );
+                }
+            }
+            visited.insert(BoardState {
+                board,
+                player: Player::White,
+            });
+        }
+        assert_eq!(visited.len(), MAX_DEPTH - 1);
+
+        let mcts = Mcts::<3, 3>::new(Device::flex());
+        let mut node = mcts.create_root_node(&state);
+        for _ in 0..2 {
+            mcts.perform_one_rollout(&mut node, &state, &mut visited);
+        }
+
+        match &node.ty {
+            MctsNodeType::Parent(parent) => {
+                assert!(!parent.children.is_empty());
+                for child in parent.children.values() {
+                    assert!(matches!(child.ty, MctsNodeType::Leaf(v) if v == 0.0));
+                }
+            }
+            MctsNodeType::Leaf(_) => panic!("expected root node to remain a parent"),
+        }
+        assert_eq!(visited.len(), MAX_DEPTH - 1);
+        assert!(!visited.contains(&state));
     }
 
     #[test]
