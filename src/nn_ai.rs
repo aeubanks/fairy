@@ -21,6 +21,7 @@ use std::fs::File;
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn all_possible_moves(width: i8, height: i8) -> Vec<Move> {
     let offsets = {
@@ -751,14 +752,38 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         starting_state: &BoardState<W, H>,
         replay_buffer: &mut ReplayBuffer<W, H>,
     ) -> (Self, TrainingStats) {
-        let mut new_examples = Vec::default();
-        {
+        let num_games = self.num_games_per_epoch;
+        let num_threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(num_games);
+        let new_examples = {
             let search = self.search();
-            for g in 0..self.num_games_per_epoch {
-                info!("game {g}/{}", self.num_games_per_epoch);
-                new_examples.append(&mut search.get_examples(starting_state));
-            }
-        }
+            let next_game = AtomicUsize::new(0);
+            let run_worker = || {
+                let mut examples = Vec::new();
+                loop {
+                    let g = next_game.fetch_add(1, Ordering::Relaxed);
+                    if g >= num_games {
+                        break;
+                    }
+                    info!("game {g}/{num_games}");
+                    examples.extend(search.get_examples(starting_state));
+                }
+                examples
+            };
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (1..num_threads).map(|_| s.spawn(run_worker)).collect();
+                let mut all_examples = run_worker();
+                for handle in handles {
+                    match handle.join() {
+                        Ok(examples) => all_examples.extend(examples),
+                        Err(payload) => std::panic::resume_unwind(payload),
+                    }
+                }
+                all_examples
+            })
+        };
         let mut num_zero_examples = 0;
         let mut num_pos_one_examples = 0;
         let mut num_neg_one_examples = 0;
@@ -1345,6 +1370,34 @@ mod tests {
         let (after_v2, _) = trained.search().value_and_policy_one(&state);
         assert!((-1.0..=1.0).contains(&after_v2));
         assert_ne!(after_v, after_v2);
+    }
+
+    #[test]
+    fn test_mcts_train_parallel_self_play() {
+        let board = BoardSquare::<1, 3>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+            (Coord::new(0, 2), Piece::new(Player::Black, Type::King)),
+        ]);
+        let state = BoardState {
+            board,
+            player: Player::White,
+        };
+        let num_games = 8;
+        let params = MctsParams {
+            num_games_per_epoch: num_games,
+            num_rollouts_per_state: 4,
+            ..MctsParams::for_testing()
+        };
+        let mcts = Mcts::with_params(Device::flex(), params);
+        let mut replay_buffer = ReplayBuffer::new(num_games * 2);
+
+        let (_trained, stats) = mcts.train(&state, &mut replay_buffer);
+        assert_eq!(stats.num_pos_one_examples, num_games);
+        assert_eq!(stats.num_neg_one_examples, num_games);
+        assert_eq!(stats.num_zero_examples, 0);
+        assert_eq!(replay_buffer.examples.len(), num_games * 2);
+        assert!(stats.value_loss.is_finite());
+        assert!(stats.policy_loss.is_finite());
     }
 
     struct TempFileGuard(PathBuf);
