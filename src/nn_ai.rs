@@ -13,6 +13,7 @@ use burn::tensor::activation;
 use burn::tensor::{Device, Tensor, TensorData};
 use derive_enum::EnumFrom;
 use log::info;
+use rand::distributions::Open01;
 use rand::{thread_rng, Rng};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashSet, VecDeque};
@@ -92,6 +93,80 @@ fn move_probabilities<const W: usize, const H: usize>(
         *p /= total_weight;
     }
     ret
+}
+
+// Marsaglia-Tsang (2000) sampler for Gamma(alpha, 1) with alpha >= 1.
+fn sample_gamma_ge_one(alpha: f64, rng: &mut impl Rng) -> f64 {
+    assert!(
+        alpha >= 1.0 && alpha.is_finite(),
+        "gamma shape must be finite and >= 1.0: {alpha}"
+    );
+    let d = alpha - 1.0 / 3.0;
+    let c = (9.0 * d).sqrt().recip();
+    loop {
+        let u1: f64 = rng.sample(Open01);
+        let u2: f64 = rng.sample(Open01);
+        let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+        let v = (1.0 + c * z).powi(3);
+        if v <= 0.0 {
+            continue;
+        }
+        let u: f64 = rng.sample(Open01);
+        let z2 = z * z;
+        if u < 1.0 - 0.0331 * z2 * z2 || u.ln() < 0.5 * z2 + d * (1.0 - v + v.ln()) {
+            return d * v;
+        }
+    }
+}
+
+fn sample_dirichlet(len: usize, alpha: f64, rng: &mut impl Rng) -> Vec<f32> {
+    assert!(len > 0, "dirichlet length must be positive");
+    assert!(
+        alpha > 0.0 && alpha.is_finite(),
+        "dirichlet alpha must be positive and finite: {alpha}"
+    );
+    let mut log_samples = Vec::with_capacity(len);
+    let mut max_log = f64::NEG_INFINITY;
+    for _ in 0..len {
+        let log_gamma = if alpha < 1.0 {
+            let u: f64 = rng.sample(Open01);
+            sample_gamma_ge_one(alpha + 1.0, rng).ln() + u.ln() / alpha
+        } else {
+            sample_gamma_ge_one(alpha, rng).ln()
+        };
+        max_log = max_log.max(log_gamma);
+        log_samples.push(log_gamma);
+    }
+    let mut sum = 0.0;
+    for x in &mut log_samples {
+        *x = (*x - max_log).exp();
+        sum += *x;
+    }
+    log_samples.into_iter().map(|w| (w / sum) as f32).collect()
+}
+
+fn add_dirichlet_noise(
+    policy: &mut FxHashMap<Move, f32>,
+    alpha: f64,
+    noise_weight: f32,
+    rng: &mut impl Rng,
+) {
+    assert!(
+        alpha > 0.0 && alpha.is_finite(),
+        "dirichlet alpha must be positive and finite: {alpha}"
+    );
+    assert!(
+        (0.0..=1.0).contains(&noise_weight),
+        "dirichlet noise weight out of range: {noise_weight}"
+    );
+    if policy.len() <= 1 {
+        return;
+    }
+    let noise = sample_dirichlet(policy.len(), alpha, rng);
+    let prior_weight = 1.0 - noise_weight;
+    for (p, n) in policy.values_mut().zip(noise) {
+        *p = prior_weight * *p + noise_weight * n;
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -191,6 +266,47 @@ struct MctsParent {
     q: f32,
     policy: FxHashMap<Move, f32>,
     children: FxHashMap<Move, MctsNode>,
+}
+
+impl MctsParent {
+    fn best_move(&self) -> Move {
+        *self
+            .children
+            .iter()
+            .max_by(|(_, c1), (_, c2)| {
+                c1.n()
+                    .cmp(&c2.n())
+                    .then_with(|| (-c1.v()).total_cmp(&(-c2.v())))
+            })
+            .unwrap()
+            .0
+    }
+}
+
+fn select_self_play_move(
+    parent: &MctsParent,
+    improved_policy: &FxHashMap<Move, f32>,
+    ply: usize,
+    rng: &mut impl Rng,
+) -> Move {
+    if ply >= TEMPERATURE_DROP_PLY {
+        return parent.best_move();
+    }
+    let sum_prob: f32 = improved_policy.values().copied().filter(|&p| p > 0.0).sum();
+    assert!(sum_prob > 0.0 && sum_prob.is_finite());
+    let mut draw: f32 = rng.gen_range(0.0..sum_prob);
+    let mut last_positive = None;
+    for (&m, &p) in improved_policy {
+        if p <= 0.0 {
+            continue;
+        }
+        if draw < p {
+            return m;
+        }
+        draw -= p;
+        last_positive = Some(m);
+    }
+    last_positive.unwrap()
 }
 
 #[derive(Debug)]
@@ -295,6 +411,9 @@ struct Mcts<const W: usize, const H: usize> {
 
 const MAX_DEPTH: usize = 200;
 const REPLAY_BUFFER_CAPACITY: usize = 20_000;
+const DIRICHLET_ALPHA: f64 = 0.3;
+const DIRICHLET_NOISE_WEIGHT: f32 = 0.25;
+const TEMPERATURE_DROP_PLY: usize = 12;
 
 impl<const W: usize, const H: usize> Mcts<W, H> {
     #[cfg(test)]
@@ -459,18 +578,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         match node {
             MctsNode::Leaf { .. } => panic!("evaluating leaf node?"),
             MctsNode::Evaluated { .. } => panic!("evaluating unvisited node?"),
-            MctsNode::Parent(parent) => {
-                *parent
-                    .children
-                    .iter()
-                    .max_by(|(_, c1), (_, c2)| {
-                        c1.n()
-                            .cmp(&c2.n())
-                            .then_with(|| (-c1.v()).total_cmp(&(-c2.v())))
-                    })
-                    .unwrap()
-                    .0
-            }
+            MctsNode::Parent(parent) => parent.best_move(),
         }
     }
 
@@ -540,25 +648,6 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             .collect()
     }
 
-    fn random_move(policy: &FxHashMap<Move, f32>, temperature: f32) -> Move {
-        let inv_temp = 1.0 / temperature;
-        let temp_modified_policy: Vec<(Move, f32)> = policy
-            .iter()
-            .filter(|(_, &p)| p > 0.0)
-            .map(|(&m, &p)| (m, p.powf(inv_temp)))
-            .collect();
-        let sum_prob: f32 = temp_modified_policy.iter().map(|&(_, p)| p).sum();
-        assert!(sum_prob > 0.0);
-        let mut rand: f32 = thread_rng().gen_range(0.0..sum_prob);
-        for &(m, p) in &temp_modified_policy {
-            if rand < p {
-                return m;
-            }
-            rand -= p;
-        }
-        temp_modified_policy.last().unwrap().0
-    }
-
     fn create_root_node(
         &self,
         state: &BoardState<W, H>,
@@ -585,7 +674,22 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
 
         let mut visited = FxHashSet::default();
         let mut node = self.create_root_node(&state, &visited);
+        let mut rng = thread_rng();
         loop {
+            match &mut node {
+                MctsNode::Parent(parent) => {
+                    add_dirichlet_noise(
+                        &mut parent.policy,
+                        DIRICHLET_ALPHA,
+                        DIRICHLET_NOISE_WEIGHT,
+                        &mut rng,
+                    );
+                }
+                MctsNode::Leaf { .. } => {}
+                MctsNode::Evaluated { .. } => {
+                    unreachable!("get_examples only advances to visited nodes")
+                }
+            }
             // perform some rollouts from current depth
             for _ in 0..self.num_rollouts_per_state {
                 self.perform_one_rollout(&mut node, &state, &mut visited);
@@ -606,7 +710,8 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                 }
                 MctsNode::Parent(mut parent) => {
                     let improved_policy = Self::node_improved_policy(&parent);
-                    let m = Self::random_move(&improved_policy, 0.5);
+                    let m =
+                        select_self_play_move(&parent, &improved_policy, examples.len(), &mut rng);
                     let next_state = state.make_move(m);
                     examples.push(MctsExample {
                         state: state.clone(),
@@ -809,6 +914,8 @@ pub fn train_ai(
 mod tests {
     use crate::board::presets;
     use crate::piece::Piece;
+    use rand::rngs::StdRng;
+    use rand::SeedableRng;
 
     use super::*;
 
@@ -1147,9 +1254,6 @@ mod tests {
 
     #[test]
     fn test_replay_buffer_fifo_and_sampling() {
-        use rand::rngs::StdRng;
-        use rand::SeedableRng;
-
         let make_example = |reward: f32| MctsExample::<1, 2> {
             state: BoardState {
                 board: BoardSquare::default(),
@@ -1483,11 +1587,184 @@ mod tests {
         let visited_move = visited_move.unwrap();
         assert_eq!(mcts.best_move(&root), visited_move);
 
+        let mut rng = StdRng::seed_from_u64(0);
         for _ in 0..64 {
             assert_eq!(
-                Mcts::<2, 2>::random_move(&improved_policy, 0.5),
+                select_self_play_move(parent, &improved_policy, 0, &mut rng),
                 visited_move
             );
         }
+    }
+
+    #[test]
+    fn test_sample_dirichlet_moments_and_simplex() {
+        let mut rng = StdRng::seed_from_u64(7);
+        assert_eq!(sample_dirichlet(1, DIRICHLET_ALPHA, &mut rng), vec![1.0]);
+
+        let k = 4usize;
+        let samples = 20_000usize;
+        let expected_mean = 1.0 / k as f64;
+        for alpha in [DIRICHLET_ALPHA, 2.0] {
+            let mut sum = vec![0.0f64; k];
+            let mut sum_sq = vec![0.0f64; k];
+            for _ in 0..samples {
+                let draw = sample_dirichlet(k, alpha, &mut rng);
+                assert_eq!(draw.len(), k);
+                let mut total = 0.0f32;
+                for (i, &x) in draw.iter().enumerate() {
+                    assert!(x.is_finite() && (0.0..=1.0).contains(&x));
+                    total += x;
+                    let xf = x as f64;
+                    sum[i] += xf;
+                    sum_sq[i] += xf * xf;
+                }
+                assert!((total - 1.0).abs() < 1e-5);
+            }
+            let alpha_0 = k as f64 * alpha;
+            let expected_var = (k - 1) as f64 / ((k * k) as f64 * (alpha_0 + 1.0));
+            for i in 0..k {
+                let mean = sum[i] / samples as f64;
+                let var = sum_sq[i] / samples as f64 - mean * mean;
+                assert!(
+                    (mean - expected_mean).abs() < 0.01,
+                    "alpha={alpha} i={i} mean={mean} expected={expected_mean}"
+                );
+                assert!(
+                    (var - expected_var).abs() < 0.005,
+                    "alpha={alpha} i={i} var={var} expected={expected_var}"
+                );
+            }
+        }
+
+        // Extreme alpha << 1 stays finite and normalized in log-space.
+        for _ in 0..64 {
+            let draw = sample_dirichlet(8, 0.01, &mut rng);
+            let sum: f32 = draw.iter().sum();
+            assert!(draw
+                .iter()
+                .all(|&x| x.is_finite() && (0.0..=1.0).contains(&x)));
+            assert!((sum - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_add_dirichlet_noise() {
+        let mut rng = StdRng::seed_from_u64(13);
+        let mv = |x0, y0, x1, y1| Move {
+            from: Coord::new(x0, y0),
+            to: Coord::new(x1, y1),
+        };
+        let (m0, m1, m2, m3) = (
+            mv(0, 0, 0, 1),
+            mv(0, 0, 1, 0),
+            mv(0, 0, 1, 1),
+            mv(1, 0, 1, 1),
+        );
+
+        let mut single = FxHashMap::from_iter([(m0, 1.0f32)]);
+        add_dirichlet_noise(
+            &mut single,
+            DIRICHLET_ALPHA,
+            DIRICHLET_NOISE_WEIGHT,
+            &mut rng,
+        );
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[&m0], 1.0);
+
+        let base = FxHashMap::from_iter([(m0, 0.5f32), (m1, 0.3), (m2, 0.15), (m3, 0.05)]);
+        let w = DIRICHLET_NOISE_WEIGHT;
+        let mut saw_change = false;
+        for _ in 0..64 {
+            let mut noisy = base.clone();
+            add_dirichlet_noise(&mut noisy, DIRICHLET_ALPHA, w, &mut rng);
+            let sum: f32 = noisy.values().sum();
+            assert!((sum - 1.0).abs() < 1e-5);
+            for (&m, &p_orig) in &base {
+                let p = noisy[&m];
+                let lo = (1.0 - w) * p_orig;
+                let hi = lo + w;
+                assert!(p.is_finite() && p >= lo - 1e-6 && p <= hi + 1e-6);
+                if (p - p_orig).abs() > 1e-4 {
+                    saw_change = true;
+                }
+            }
+        }
+        assert!(saw_change);
+    }
+
+    #[test]
+    fn test_select_self_play_move_temperature_schedule() {
+        let mut rng = StdRng::seed_from_u64(29);
+        let mv = |x0, y0, x1, y1| Move {
+            from: Coord::new(x0, y0),
+            to: Coord::new(x1, y1),
+        };
+        let (m_a, m_b, m_c) = (mv(0, 0, 0, 1), mv(0, 0, 1, 0), mv(0, 0, 1, 1));
+
+        let parent = MctsParent {
+            n: NonZeroU32::new(11).unwrap(),
+            q: 0.0,
+            policy: FxHashMap::default(),
+            children: FxHashMap::from_iter([
+                (m_a, MctsNode::Leaf { v: 0.0, n: 6 }),
+                (m_b, MctsNode::Leaf { v: 0.0, n: 3 }),
+                (m_c, MctsNode::Leaf { v: 0.0, n: 1 }),
+            ]),
+        };
+        let improved_policy = Mcts::<2, 2>::node_improved_policy(&parent);
+
+        for ply in [0, TEMPERATURE_DROP_PLY - 1] {
+            let mut counts = FxHashMap::default();
+            let trials = 2_000usize;
+            for _ in 0..trials {
+                let m = select_self_play_move(&parent, &improved_policy, ply, &mut rng);
+                *counts.entry(m).or_insert(0usize) += 1;
+            }
+            for (m, expected) in [(m_a, 0.6), (m_b, 0.3), (m_c, 0.1)] {
+                let freq = counts[&m] as f64 / trials as f64;
+                assert!(
+                    (freq - expected).abs() < 0.04,
+                    "ply={ply} move={m:?} freq={freq} expected={expected}"
+                );
+            }
+        }
+
+        for ply in [TEMPERATURE_DROP_PLY, TEMPERATURE_DROP_PLY + 5] {
+            for _ in 0..64 {
+                assert_eq!(
+                    select_self_play_move(&parent, &improved_policy, ply, &mut rng),
+                    m_a
+                );
+            }
+        }
+
+        // Tied visit counts break ties by -child.v() once temperature drops.
+        let tied_parent = MctsParent {
+            n: NonZeroU32::new(11).unwrap(),
+            q: 0.0,
+            policy: FxHashMap::default(),
+            children: FxHashMap::from_iter([
+                (m_a, MctsNode::Leaf { v: 0.2, n: 5 }),
+                (m_b, MctsNode::Leaf { v: -0.4, n: 5 }),
+            ]),
+        };
+        let tied_policy = Mcts::<2, 2>::node_improved_policy(&tied_parent);
+        assert_eq!(tied_parent.best_move(), m_b);
+        for _ in 0..64 {
+            assert_eq!(
+                select_self_play_move(&tied_parent, &tied_policy, TEMPERATURE_DROP_PLY, &mut rng),
+                m_b
+            );
+        }
+        let mut early_seen = HashSet::new();
+        for _ in 0..64 {
+            early_seen.insert(select_self_play_move(
+                &tied_parent,
+                &tied_policy,
+                TEMPERATURE_DROP_PLY - 1,
+                &mut rng,
+            ));
+        }
+        assert_eq!(early_seen, HashSet::from([m_a, m_b]));
     }
 }
