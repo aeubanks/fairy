@@ -16,6 +16,7 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 const DEFAULT_PLAY_ROLLOUTS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 const DEFAULT_PLAY_EXPLORATION: f32 = 1.0;
@@ -67,13 +68,14 @@ fn format_move(m: Move) -> String {
     format!("{} {} -> {} {}", m.from.x, m.from.y, m.to.x, m.to.y)
 }
 
-fn format_nn_move(nn_move: NnMove) -> String {
+fn format_nn_move(nn_move: NnMove, elapsed: Duration) -> String {
     format!(
-        "NN played {} (eval {:+.2}, visits {}/{})",
+        "NN played {} (eval {:+.2}, visits {}/{}, {:.2}s)",
         format_move(nn_move.mv),
         nn_move.value,
         nn_move.visits,
-        nn_move.total_visits
+        nn_move.total_visits,
+        elapsed.as_secs_f64()
     )
 }
 
@@ -182,10 +184,11 @@ fn play_game_with_io<const W: usize, const H: usize>(
                 game.make_move(m);
             }
             Opponent::Nn { side, player: nn } if *side == player => {
+                let start = Instant::now();
                 let nn_move = nn
                     .select_move(&mut game)
                     .expect("non-terminal position must yield an NN move");
-                writeln!(output, "{}", format_nn_move(nn_move))?;
+                writeln!(output, "{}", format_nn_move(nn_move, start.elapsed()))?;
                 game.make_move(nn_move.mv);
             }
             Opponent::Human | Opponent::Cpu { .. } | Opponent::Nn { .. } => {
@@ -936,28 +939,34 @@ mod tests {
 
         // NN move formatting (positive win eval and normalized +0.00 draw eval).
         assert_eq!(
-            format_nn_move(NnMove {
-                mv: Move {
-                    from: Coord::new(0, 0),
-                    to: Coord::new(0, 1),
+            format_nn_move(
+                NnMove {
+                    mv: Move {
+                        from: Coord::new(0, 0),
+                        to: Coord::new(0, 1),
+                    },
+                    value: 1.0,
+                    visits: 2,
+                    total_visits: 2,
                 },
-                value: 1.0,
-                visits: 2,
-                total_visits: 2,
-            }),
-            "NN played 0 0 -> 0 1 (eval +1.00, visits 2/2)"
+                Duration::from_millis(150),
+            ),
+            "NN played 0 0 -> 0 1 (eval +1.00, visits 2/2, 0.15s)"
         );
         assert_eq!(
-            format_nn_move(NnMove {
-                mv: Move {
-                    from: Coord::new(1, 2),
-                    to: Coord::new(2, 3),
+            format_nn_move(
+                NnMove {
+                    mv: Move {
+                        from: Coord::new(1, 2),
+                        to: Coord::new(2, 3),
+                    },
+                    value: 0.0,
+                    visits: 3,
+                    total_visits: 10,
                 },
-                value: 0.0,
-                visits: 3,
-                total_visits: 10,
-            }),
-            "NN played 1 2 -> 2 3 (eval +0.00, visits 3/10)"
+                Duration::from_millis(1234),
+            ),
+            "NN played 1 2 -> 2 3 (eval +0.00, visits 3/10, 1.23s)"
         );
 
         // Missing checkpoint returns io::Error from PlayArgs::into_opponent.
