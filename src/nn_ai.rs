@@ -771,10 +771,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             total_value_loss += vs_loss.clone().into_scalar::<f32>() as f64;
             total_policy_loss += ps_loss.clone().into_scalar::<f32>() as f64;
 
-            // weight value loss more
-            // value loss tends to be order of 0.1
-            // policy loss tends to be order of 5
-            let loss = vs_loss.mul_scalar(10.0) + ps_loss;
+            let loss = vs_loss + ps_loss;
             let grads = loss.backward();
             let grads = GradientsParams::from_grads(grads, &self.model);
             self.model = self.optim.step(self.learning_rate, self.model, grads);
