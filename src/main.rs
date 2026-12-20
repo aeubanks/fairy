@@ -1,7 +1,8 @@
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use fairy::board::{presets, Board, Move};
 use fairy::coord::Coord;
 use fairy::moves::all_legal_moves;
+use fairy::nn::NNConfigOverrides;
 use fairy::piece::{Type::*, *};
 use fairy::player::Player::*;
 use fairy::tablebase::*;
@@ -215,6 +216,59 @@ fn parse_non_negative_finite_f32(s: &str) -> Result<f32, String> {
     Ok(x)
 }
 
+#[derive(Args, Debug, Default)]
+struct NnBodyArgs {
+    #[arg(
+        long,
+        help = "Number of convolutional filters in the NN body [default: 32]"
+    )]
+    body_num_filters: Option<NonZeroUsize>,
+    #[arg(long, help = "Number of residual blocks in the NN body [default: 3]")]
+    body_num_res_blocks: Option<usize>,
+}
+
+#[derive(Args, Debug, Default)]
+struct NnValueHeadArgs {
+    #[arg(
+        long,
+        help = "Number of convolutional filters in the NN value head [default: 4]"
+    )]
+    value_head_num_filters: Option<NonZeroUsize>,
+    #[arg(long, help = "Hidden layer size in the NN value head [default: 64]")]
+    value_head_hidden_layer_size: Option<NonZeroUsize>,
+}
+
+#[derive(Args, Debug, Default)]
+struct NnPolicyHeadArgs {
+    #[arg(
+        long,
+        help = "Number of convolutional filters in the NN policy head [default: 8]"
+    )]
+    policy_head_num_filters: Option<NonZeroUsize>,
+}
+
+#[derive(Args, Debug, Default)]
+struct NnArgs {
+    #[command(flatten)]
+    body: NnBodyArgs,
+    #[command(flatten)]
+    value_head: NnValueHeadArgs,
+    #[command(flatten)]
+    policy_head: NnPolicyHeadArgs,
+}
+
+impl NnArgs {
+    fn to_overrides(&self) -> NNConfigOverrides {
+        NNConfigOverrides {
+            body_num_filters: self.body.body_num_filters,
+            body_num_res_blocks: self.body.body_num_res_blocks,
+            value_head_num_filters: self.value_head.value_head_num_filters,
+            value_head_hidden_layer_size: self.value_head.value_head_hidden_layer_size,
+            policy_head_num_filters: self.policy_head.policy_head_num_filters,
+        }
+    }
+}
+
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
@@ -230,8 +284,18 @@ enum Command {
         parallel: Option<usize>,
     },
     Perft,
-    NnTablebasePolicy,
-    NnTablebaseValue,
+    NnTablebasePolicy {
+        #[command(flatten)]
+        body: NnBodyArgs,
+        #[command(flatten)]
+        policy_head: NnPolicyHeadArgs,
+    },
+    NnTablebaseValue {
+        #[command(flatten)]
+        body: NnBodyArgs,
+        #[command(flatten)]
+        value_head: NnValueHeadArgs,
+    },
     NnAi {
         #[arg(long = "load-vars", help = "load vars from file")]
         load_vars_path: Option<PathBuf>,
@@ -249,6 +313,8 @@ enum Command {
         num_games_per_epoch: usize,
         #[arg(long, default_value = "100")]
         num_rollouts_per_state: usize,
+        #[command(flatten)]
+        nn: NnArgs,
     },
     NnMatch {
         model_a: PathBuf,
@@ -281,8 +347,27 @@ fn main() -> std::io::Result<()> {
             parallel,
         } => tablebase::<6, 6>(parallel, num_pieces),
         Perft => run_perft(),
-        NnTablebasePolicy => nn_tablebase::train_nn_tablebase_policy::<6, 6>(500, 500, 500),
-        NnTablebaseValue => nn_tablebase::train_nn_tablebase_value::<6, 6>(500, 500, 500),
+        NnTablebasePolicy { body, policy_head } => {
+            let nn_config = NNConfigOverrides {
+                body_num_filters: body.body_num_filters,
+                body_num_res_blocks: body.body_num_res_blocks,
+                policy_head_num_filters: policy_head.policy_head_num_filters,
+                ..NNConfigOverrides::default()
+            }
+            .resolve_default();
+            nn_tablebase::train_nn_tablebase_policy::<6, 6>(500, 500, 500, nn_config);
+        }
+        NnTablebaseValue { body, value_head } => {
+            let nn_config = NNConfigOverrides {
+                body_num_filters: body.body_num_filters,
+                body_num_res_blocks: body.body_num_res_blocks,
+                value_head_num_filters: value_head.value_head_num_filters,
+                value_head_hidden_layer_size: value_head.value_head_hidden_layer_size,
+                ..NNConfigOverrides::default()
+            }
+            .resolve_default();
+            nn_tablebase::train_nn_tablebase_value::<6, 6>(500, 500, 500, nn_config);
+        }
         NnAi {
             load_vars_path,
             save_vars_path,
@@ -292,6 +377,7 @@ fn main() -> std::io::Result<()> {
             exploration_factor,
             num_games_per_epoch,
             num_rollouts_per_state,
+            nn,
         } => nn_ai::train_ai(
             load_vars_path,
             save_vars_path,
@@ -301,6 +387,7 @@ fn main() -> std::io::Result<()> {
             exploration_factor,
             num_games_per_epoch,
             num_rollouts_per_state,
+            nn.to_overrides(),
         ),
         NnMatch {
             model_a,
@@ -396,8 +483,130 @@ mod tests {
             &["--exploration-factor=-0.1"],
             &["--exploration-factor=NaN"],
             &["--exploration-factor=inf"],
+            &["--body-num-filters", "64"],
         ] {
             assert!(parse(invalid).is_err(), "expected failure for {invalid:?}");
         }
+    }
+
+    #[test]
+    fn test_nn_arch_cli_parsing() {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let parse_sub = |sub: &str, extra: &[&str]| {
+            Cli::try_parse_from(["fairy", sub].into_iter().chain(extra.iter().copied()))
+        };
+
+        // nn-ai: omitted flags stay None.
+        let Command::NnAi { nn, .. } = parse_sub("nn-ai", &[]).unwrap().command else {
+            panic!("expected NnAi command");
+        };
+        assert_eq!(nn.to_overrides(), NNConfigOverrides::default());
+
+        // nn-ai: custom flags including --body-num-res-blocks 0.
+        let Command::NnAi { nn, .. } = parse_sub(
+            "nn-ai",
+            &[
+                "--body-num-filters",
+                "64",
+                "--body-num-res-blocks",
+                "0",
+                "--value-head-num-filters",
+                "2",
+                "--value-head-hidden-layer-size",
+                "128",
+                "--policy-head-num-filters",
+                "16",
+            ],
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("expected NnAi command");
+        };
+        assert_eq!(
+            nn.to_overrides(),
+            NNConfigOverrides {
+                body_num_filters: Some(nz(64)),
+                body_num_res_blocks: Some(0),
+                value_head_num_filters: Some(nz(2)),
+                value_head_hidden_layer_size: Some(nz(128)),
+                policy_head_num_filters: Some(nz(16)),
+            }
+        );
+
+        // nn-ai: reject 0 for positive dims and negative values for all dims.
+        for invalid in [
+            &["--body-num-filters", "0"][..],
+            &["--value-head-num-filters", "0"],
+            &["--value-head-hidden-layer-size", "0"],
+            &["--policy-head-num-filters", "0"],
+            &["--body-num-filters=-1"],
+            &["--body-num-res-blocks=-1"],
+            &["--value-head-num-filters=-1"],
+            &["--value-head-hidden-layer-size=-1"],
+            &["--policy-head-num-filters=-1"],
+        ] {
+            assert!(
+                parse_sub("nn-ai", invalid).is_err(),
+                "expected nn-ai failure for {invalid:?}"
+            );
+        }
+
+        // nn-tablebase-policy: accepts body + policy, rejects value-head.
+        let Command::NnTablebasePolicy { body, policy_head } = parse_sub(
+            "nn-tablebase-policy",
+            &[
+                "--body-num-filters",
+                "48",
+                "--body-num-res-blocks",
+                "2",
+                "--policy-head-num-filters",
+                "12",
+            ],
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("expected NnTablebasePolicy command");
+        };
+        assert_eq!(body.body_num_filters, Some(nz(48)));
+        assert_eq!(body.body_num_res_blocks, Some(2));
+        assert_eq!(policy_head.policy_head_num_filters, Some(nz(12)));
+
+        for invalid in [
+            &["--value-head-num-filters", "4"][..],
+            &["--value-head-hidden-layer-size", "64"],
+        ] {
+            assert!(
+                parse_sub("nn-tablebase-policy", invalid).is_err(),
+                "expected nn-tablebase-policy failure for {invalid:?}"
+            );
+        }
+
+        // nn-tablebase-value: accepts body + value, rejects policy-head.
+        let Command::NnTablebaseValue { body, value_head } = parse_sub(
+            "nn-tablebase-value",
+            &[
+                "--body-num-filters",
+                "16",
+                "--body-num-res-blocks",
+                "0",
+                "--value-head-num-filters",
+                "6",
+                "--value-head-hidden-layer-size",
+                "32",
+            ],
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("expected NnTablebaseValue command");
+        };
+        assert_eq!(body.body_num_filters, Some(nz(16)));
+        assert_eq!(body.body_num_res_blocks, Some(0));
+        assert_eq!(value_head.value_head_num_filters, Some(nz(6)));
+        assert_eq!(value_head.value_head_hidden_layer_size, Some(nz(32)));
+
+        assert!(parse_sub("nn-tablebase-value", &["--policy-head-num-filters", "8"]).is_err());
     }
 }

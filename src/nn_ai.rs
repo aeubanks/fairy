@@ -1,7 +1,7 @@
 use crate::board::{presets, Board, BoardSquare, Move};
 use crate::coord::Coord;
 use crate::moves;
-use crate::nn::{boards_to_tensor, PolicyValueNet};
+use crate::nn::{boards_to_tensor, NNConfig, NNConfigOverrides, PolicyValueNet};
 use crate::piece::Type;
 use crate::player::Player;
 use crate::timer::Timer;
@@ -384,6 +384,7 @@ struct MctsParams {
     num_games_per_epoch: usize,
     batch_size: usize,
     training_steps_per_epoch: usize,
+    nn_config: NNConfig,
 }
 
 impl Default for MctsParams {
@@ -395,6 +396,7 @@ impl Default for MctsParams {
             num_rollouts_per_state: 50,
             batch_size: 64,
             training_steps_per_epoch: 64,
+            nn_config: NNConfig::default(),
         }
     }
 }
@@ -409,6 +411,7 @@ impl MctsParams {
             num_rollouts_per_state: 10,
             batch_size: 4,
             training_steps_per_epoch: 2,
+            nn_config: NNConfig::default(),
         }
     }
 }
@@ -435,9 +438,46 @@ const CHECKPOINT_INTERVAL_EPOCHS: usize = 5;
 const EVAL_INTERVAL_EPOCHS: usize = 10;
 const EVAL_GAMES: usize = 20;
 
+fn resolve_burnpack_path(path: &Path) -> PathBuf {
+    if path.extension().is_some() {
+        return path.to_path_buf();
+    }
+    let mut resolved = path.to_path_buf();
+    resolved.set_extension(burn::store::burn_pack::EXTENSION);
+    resolved
+}
+
+fn read_model_config(resolved_path: &Path) -> Result<NNConfig, String> {
+    let reader = burn::store::burn_pack::Reader::from_file_exact(resolved_path)
+        .map_err(|err| format!("failed to read {}: {err}", resolved_path.display()))?;
+    NNConfig::from_metadata(reader.metadata()).map_err(|err| {
+        format!(
+            "invalid model metadata in {}: {err}",
+            resolved_path.display()
+        )
+    })
+}
+
 fn save_model(model: &PolicyValueNet, p: impl AsRef<Path>) {
     let mut store = BurnpackStore::from_file(p.as_ref()).overwrite(true);
+    for (key, value) in model.config().to_metadata() {
+        store = store.metadata(key, value);
+    }
     model.save_into(&mut store).unwrap();
+}
+
+fn load_tensors_into(model: &mut PolicyValueNet, resolved_path: &Path) -> Result<(), String> {
+    let mut store = BurnpackStore::from_file(resolved_path).auto_extension(false);
+    let result = model
+        .load_from(&mut store)
+        .map_err(|err| format!("{err}"))?;
+    if !result.unused.is_empty() {
+        return Err(format!(
+            "checkpoint contains unexpected unused tensors: {}",
+            result.unused.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn load_model<const W: usize, const H: usize>(
@@ -445,13 +485,26 @@ fn load_model<const W: usize, const H: usize>(
     num_moves: usize,
     device: &Device,
 ) -> PolicyValueNet {
-    let path = p.as_ref();
-    let mut model = PolicyValueNet::new(W, H, num_moves, device);
-    let mut store = BurnpackStore::from_file(path);
+    let resolved = resolve_burnpack_path(p.as_ref());
+    let config = read_model_config(&resolved).unwrap_or_else(|err| panic!("{err}"));
+    let mut model = PolicyValueNet::new(W, H, num_moves, config, device);
+    load_tensors_into(&mut model, &resolved)
+        .unwrap_or_else(|err| panic!("failed to load model from {}: {err}", resolved.display()));
     model
-        .load_from(&mut store)
-        .unwrap_or_else(|err| panic!("failed to load model from {}: {err}", path.display()));
-    model
+}
+
+fn resolve_train_nn_config(
+    load_vars_path: Option<&Path>,
+    overrides: NNConfigOverrides,
+) -> Result<NNConfig, String> {
+    match load_vars_path {
+        None => Ok(overrides.resolve_default()),
+        Some(path) => {
+            let ckpt = read_model_config(&resolve_burnpack_path(path))?;
+            overrides.validate_matches(ckpt)?;
+            Ok(ckpt)
+        }
+    }
 }
 
 impl<const W: usize, const H: usize> Mcts<W, H> {
@@ -477,7 +530,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         let all_possible_moves_idx = all_possible_moves_idx(W as i8, H as i8);
         let num_moves = all_possible_moves_idx.len();
         let train_device = device.clone().autodiff();
-        let model = PolicyValueNet::new(W, H, num_moves, &train_device);
+        let model = PolicyValueNet::new(W, H, num_moves, params.nn_config, &train_device);
         let optim = AdamWConfig::new().with_weight_decay(1e-4).init();
 
         Self {
@@ -499,9 +552,24 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         save_model(&self.model.valid(), p);
     }
 
+    fn try_load_vars(&mut self, p: impl AsRef<Path>) -> Result<(), String> {
+        let resolved = resolve_burnpack_path(p.as_ref());
+        let file_config = read_model_config(&resolved)?;
+        let model_config = self.model.config();
+        if file_config != model_config {
+            return Err(format!(
+                "checkpoint NN config {:?} in {} does not match model config {:?}",
+                file_config,
+                resolved.display(),
+                model_config
+            ));
+        }
+        load_tensors_into(&mut self.model, &resolved)
+            .map_err(|err| format!("failed to load model from {}: {err}", resolved.display()))
+    }
+
     fn load_vars(&mut self, p: impl AsRef<Path>) {
-        let mut store = BurnpackStore::from_file(p.as_ref());
-        self.model.load_from(&mut store).unwrap();
+        self.try_load_vars(p).unwrap_or_else(|err| panic!("{err}"));
     }
 
     fn search(&self) -> MctsSearch<'_, W, H> {
@@ -1355,7 +1423,12 @@ pub fn train_ai(
     exploration_factor: f32,
     num_games_per_epoch: usize,
     num_rollouts_per_state: usize,
+    nn_config_overrides: NNConfigOverrides,
 ) {
+    let nn_config = resolve_train_nn_config(load_vars_path.as_deref(), nn_config_overrides)
+        .unwrap_or_else(|err| panic!("{err}"));
+    info!("NN config: {nn_config:?}");
+
     let mut stats_file = stats_path.map(|p| {
         let mut file = File::create(p).unwrap();
         writeln!(
@@ -1376,6 +1449,7 @@ pub fn train_ai(
         learning_rate,
         num_games_per_epoch,
         num_rollouts_per_state,
+        nn_config,
         ..MctsParams::default()
     };
     let mut mcts = Mcts::with_params(device, params);
@@ -1543,8 +1617,10 @@ pub fn play_match(
 
     info!("loading model A from {:?}", model_a_path);
     let model_a = Arc::new(load_model::<6, 6>(&model_a_path, num_moves, &device));
+    info!("model A config: {:?}", model_a.config());
     info!("loading model B from {:?}", model_b_path);
     let model_b = Arc::new(load_model::<6, 6>(&model_b_path, num_moves, &device));
+    info!("model B config: {:?}", model_b.config());
 
     let search_a = MctsSearch {
         all_possible_moves_idx: &all_possible_moves_idx,
@@ -3206,6 +3282,273 @@ mod tests {
         assert_eq!(search_b.value_and_policy(&state), (vb, pb));
 
         let openings = generate_openings(&state, 2, 2, &mut StdRng::seed_from_u64(5));
+        let stats = eval_match(&search_a, &search_b, &openings);
+        assert_eq!(stats.games(), 4);
+        assert_eq!(stats.as_white.games(), 2);
+        assert_eq!(stats.as_black.games(), 2);
+        assert!(stats.total_plies >= 4);
+        assert!((0.0..=1.0).contains(&stats.score()));
+    }
+
+    fn nz(n: usize) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(n).unwrap()
+    }
+
+    fn save_raw_model(model: &PolicyValueNet, p: impl AsRef<Path>) {
+        let mut raw_store = BurnpackStore::from_file(p.as_ref()).overwrite(true);
+        model.save_into(&mut raw_store).unwrap();
+    }
+
+    #[test]
+    fn test_custom_arch_save_load_and_validation() {
+        let state = BoardState {
+            board: BoardSquare::<3, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let device = Device::flex();
+        let moves_idx = all_possible_moves_idx(3, 3);
+        let num_moves = moves_idx.len();
+
+        let zero_block_config = NNConfig {
+            body_num_filters: nz(12),
+            body_num_res_blocks: 0,
+            value_head_num_filters: nz(2),
+            value_head_hidden_layer_size: nz(17),
+            policy_head_num_filters: nz(5),
+        };
+        let custom_config = NNConfig {
+            body_num_filters: nz(16),
+            body_num_res_blocks: 2,
+            value_head_num_filters: nz(3),
+            value_head_hidden_layer_size: nz(24),
+            policy_head_num_filters: nz(6),
+        };
+
+        // Round-trip custom architectures (including 0 res blocks and extensionless path).
+        for (config, use_no_ext) in [(zero_block_config, false), (custom_config, true)] {
+            let mcts = Mcts::<3, 3>::with_params(
+                device.clone(),
+                MctsParams {
+                    nn_config: config,
+                    ..MctsParams::for_testing()
+                },
+            );
+            let (v_orig, p_orig) = mcts.search().value_and_policy(&state);
+
+            let guard = TempFileGuard::new_bpk("custom_arch_round_trip");
+            let save_path = if use_no_ext {
+                guard.0.with_extension("")
+            } else {
+                guard.0.clone()
+            };
+            mcts.save_vars(&save_path);
+
+            let loaded_model = load_model::<3, 3>(&save_path, num_moves, &device);
+            assert_eq!(loaded_model.config(), config);
+            let loaded_search = MctsSearch::<3, 3> {
+                all_possible_moves_idx: &moves_idx,
+                exploration_factor: 1.0,
+                num_rollouts_per_state: 4,
+                model: Arc::new(loaded_model),
+                device: &device,
+            };
+            let (v_loaded, p_loaded) = loaded_search.value_and_policy(&state);
+            assert_eq!(v_loaded, v_orig);
+            assert_eq!(p_loaded, p_orig);
+
+            // Mcts::try_load_vars succeeds for matching config and fails closed on mismatch.
+            let mut matching_mcts = Mcts::<3, 3>::with_params(
+                device.clone(),
+                MctsParams {
+                    nn_config: config,
+                    ..MctsParams::for_testing()
+                },
+            );
+            assert_eq!(matching_mcts.try_load_vars(&save_path), Ok(()));
+            assert_eq!(
+                matching_mcts.search().value_and_policy(&state),
+                (v_orig, p_orig)
+            );
+
+            let mut default_mcts = Mcts::<3, 3>::new(device.clone());
+            let mismatch_err = default_mcts.try_load_vars(&save_path).unwrap_err();
+            assert!(
+                mismatch_err.contains("does not match model config"),
+                "unexpected mismatch error: {mismatch_err}"
+            );
+        }
+
+        // Pre-metadata BurnpackStore checkpoint (no fairy.* keys) loads via default 3x32 fallback.
+        let default_mcts = Mcts::<3, 3>::new(device.clone());
+        let (v_def, p_def) = default_mcts.search().value_and_policy(&state);
+        let raw_default_guard = TempFileGuard::new_bpk("pre_metadata_default");
+        save_raw_model(&default_mcts.model.valid(), &raw_default_guard);
+        assert_eq!(
+            read_model_config(raw_default_guard.as_ref()),
+            Ok(NNConfig::DEFAULT)
+        );
+        let loaded_default = load_model::<3, 3>(&raw_default_guard, num_moves, &device);
+        assert_eq!(loaded_default.config(), NNConfig::DEFAULT);
+        let loaded_default_search = MctsSearch::<3, 3> {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+            model: Arc::new(loaded_default),
+            device: &device,
+        };
+        assert_eq!(
+            loaded_default_search.value_and_policy(&state),
+            (v_def, p_def)
+        );
+
+        // Raw .bpk with extra res blocks (no metadata -> falls back to 3 blocks) is rejected by
+        // load_tensors_into because res_blocks 3..5 remain unused instead of being silently dropped.
+        let deeper_config = NNConfig {
+            body_num_res_blocks: 5,
+            ..NNConfig::DEFAULT
+        };
+        let deeper_model = PolicyValueNet::new(3, 3, num_moves, deeper_config, &device);
+        let extra_tensors_guard = TempFileGuard::new_bpk("extra_unused_tensors");
+        save_raw_model(&deeper_model, &extra_tensors_guard);
+        let mut target_default = PolicyValueNet::new(3, 3, num_moves, NNConfig::DEFAULT, &device);
+        let unused_err =
+            load_tensors_into(&mut target_default, extra_tensors_guard.as_ref()).unwrap_err();
+        assert!(
+            unused_err.contains("unused tensors"),
+            "expected unused tensors error, got: {unused_err}"
+        );
+    }
+
+    #[test]
+    fn test_resolve_train_nn_config() {
+        let device = Device::flex();
+
+        // None -> resolves defaults + overrides.
+        assert_eq!(
+            resolve_train_nn_config(None, NNConfigOverrides::default()),
+            Ok(NNConfig::DEFAULT)
+        );
+        let custom_overrides = NNConfigOverrides {
+            body_num_filters: Some(nz(16)),
+            body_num_res_blocks: Some(1),
+            value_head_num_filters: Some(nz(2)),
+            value_head_hidden_layer_size: Some(nz(18)),
+            policy_head_num_filters: Some(nz(4)),
+        };
+        let custom_config = custom_overrides.resolve_default();
+        assert_eq!(
+            resolve_train_nn_config(None, custom_overrides),
+            Ok(custom_config)
+        );
+
+        // Some(custom checkpoint): empty and matching overrides succeed, conflicting fails.
+        let custom_guard = TempFileGuard::new_bpk("resolve_train_custom");
+        let custom_model = PolicyValueNet::new(3, 3, 10, custom_config, &device);
+        save_model(&custom_model, &custom_guard);
+        let custom_no_ext = custom_guard.0.with_extension("");
+
+        for path in [custom_guard.as_ref(), custom_no_ext.as_path()] {
+            assert_eq!(
+                resolve_train_nn_config(Some(path), NNConfigOverrides::default()),
+                Ok(custom_config)
+            );
+            assert_eq!(
+                resolve_train_nn_config(Some(path), custom_overrides),
+                Ok(custom_config)
+            );
+            let conflicting = NNConfigOverrides {
+                body_num_filters: Some(nz(32)),
+                ..NNConfigOverrides::default()
+            };
+            let err = resolve_train_nn_config(Some(path), conflicting).unwrap_err();
+            assert!(
+                err.contains("body_num_filters: CLI=32, checkpoint=16"),
+                "unexpected conflict error: {err}"
+            );
+        }
+
+        // Some(pre-metadata checkpoint): resolves to DEFAULT, rejects conflicting overrides.
+        let pre_meta_guard = TempFileGuard::new_bpk("resolve_train_pre_meta");
+        let default_model = PolicyValueNet::new(3, 3, 10, NNConfig::DEFAULT, &device);
+        save_raw_model(&default_model, &pre_meta_guard);
+        assert_eq!(
+            resolve_train_nn_config(Some(pre_meta_guard.as_ref()), NNConfigOverrides::default()),
+            Ok(NNConfig::DEFAULT)
+        );
+        let err = resolve_train_nn_config(
+            Some(pre_meta_guard.as_ref()),
+            NNConfigOverrides {
+                body_num_res_blocks: Some(0),
+                ..NNConfigOverrides::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("body_num_res_blocks: CLI=0, checkpoint=3"),
+            "unexpected conflict error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_eval_match_mixed_architectures() {
+        let state = BoardState {
+            board: BoardSquare::<3, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let device = Device::flex();
+        let moves_idx = all_possible_moves_idx(3, 3);
+        let num_moves = moves_idx.len();
+
+        // Model A: pre-metadata raw 3x32 BurnpackStore checkpoint.
+        let mcts_a = Mcts::<3, 3>::new(device.clone());
+        let guard_a = TempFileGuard::new_bpk("mixed_match_a");
+        save_raw_model(&mcts_a.model.valid(), &guard_a);
+
+        // Model B: smaller custom architecture saved with metadata.
+        let config_b = NNConfig {
+            body_num_filters: nz(10),
+            body_num_res_blocks: 1,
+            value_head_num_filters: nz(2),
+            value_head_hidden_layer_size: nz(16),
+            policy_head_num_filters: nz(4),
+        };
+        let mcts_b = Mcts::<3, 3>::with_params(
+            device.clone(),
+            MctsParams {
+                nn_config: config_b,
+                ..MctsParams::for_testing()
+            },
+        );
+        let guard_b = TempFileGuard::new_bpk("mixed_match_b");
+        mcts_b.save_vars(&guard_b);
+
+        let loaded_a = Arc::new(load_model::<3, 3>(&guard_a, num_moves, &device));
+        let loaded_b = Arc::new(load_model::<3, 3>(&guard_b, num_moves, &device));
+        assert_eq!(loaded_a.config(), NNConfig::DEFAULT);
+        assert_eq!(loaded_b.config(), config_b);
+
+        let search_a = MctsSearch::<3, 3> {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+            model: loaded_a,
+            device: &device,
+        };
+        let search_b = MctsSearch::<3, 3> {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+            model: loaded_b,
+            device: &device,
+        };
+
+        let openings = generate_openings(&state, 2, 2, &mut StdRng::seed_from_u64(17));
         let stats = eval_match(&search_a, &search_b, &openings);
         assert_eq!(stats.games(), 4);
         assert_eq!(stats.as_white.games(), 2);

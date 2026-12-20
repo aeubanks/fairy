@@ -1,6 +1,6 @@
 use crate::board::{board_piece_to_square, Board};
 use crate::coord::Coord;
-use crate::nn::{boards_to_tensor, NNBody, NNPolicyHead, NNValueHead};
+use crate::nn::{boards_to_tensor, NNBody, NNConfig, NNPolicyHead, NNValueHead};
 use crate::piece::{Piece, Type};
 use crate::player::Player;
 use crate::tablebase::{generate_tablebase, PieceSet, TBBoard, TBMoveType, Tablebase};
@@ -19,10 +19,16 @@ struct PolicyNet {
 }
 
 impl PolicyNet {
-    fn new(width: usize, height: usize, num_outputs: usize, device: &Device) -> Self {
+    fn new(
+        width: usize,
+        height: usize,
+        num_outputs: usize,
+        nn_config: NNConfig,
+        device: &Device,
+    ) -> Self {
         Self {
-            body: NNBody::new(device),
-            policy_head: NNPolicyHead::new(width, height, num_outputs, device),
+            body: NNBody::new(nn_config, device),
+            policy_head: NNPolicyHead::new(width, height, num_outputs, nn_config, device),
         }
     }
 
@@ -38,10 +44,10 @@ struct ValueNet {
 }
 
 impl ValueNet {
-    fn new(width: usize, height: usize, device: &Device) -> Self {
+    fn new(width: usize, height: usize, nn_config: NNConfig, device: &Device) -> Self {
         Self {
-            body: NNBody::new(device),
-            value_head: NNValueHead::new(width, height, device),
+            body: NNBody::new(nn_config, device),
+            value_head: NNValueHead::new(width, height, nn_config, device),
         }
     }
 
@@ -152,13 +158,14 @@ pub fn train_nn_tablebase_policy<const W: usize, const H: usize>(
     num_epochs: usize,
     num_boards_per_epoch: usize,
     num_boards_to_evaluate: usize,
+    nn_config: NNConfig,
 ) {
     let device = Device::flex();
     let train_device = device.clone().autodiff();
 
     let tb = tablebase::<W, H>();
 
-    let mut model = PolicyNet::new(W, H, 3, &train_device);
+    let mut model = PolicyNet::new(W, H, 3, nn_config, &train_device);
     let mut optim = AdamConfig::new().init();
     let loss_fn = CrossEntropyLossConfig::new().init(&train_device);
 
@@ -209,13 +216,14 @@ pub fn train_nn_tablebase_value<const W: usize, const H: usize>(
     num_epochs: usize,
     num_boards_per_epoch: usize,
     num_boards_to_evaluate: usize,
+    nn_config: NNConfig,
 ) {
     let device = Device::flex();
     let train_device = device.clone().autodiff();
 
     let tb = tablebase::<W, H>();
 
-    let mut model = ValueNet::new(W, H, &train_device);
+    let mut model = ValueNet::new(W, H, nn_config, &train_device);
     let mut optim = AdamConfig::new().init();
 
     let (evaluate_xs, evaluate_targets) = {
@@ -267,11 +275,11 @@ mod tests {
 
     #[test]
     fn test_train_nn_tablebase_policy() {
-        train_nn_tablebase_policy::<4, 4>(1, 3, 1);
+        train_nn_tablebase_policy::<4, 4>(1, 3, 1, NNConfig::default());
     }
 
     #[test]
     fn test_train_nn_tablebase_value() {
-        train_nn_tablebase_value::<4, 4>(1, 3, 1);
+        train_nn_tablebase_value::<4, 4>(1, 3, 1, NNConfig::default());
     }
 }
