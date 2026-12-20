@@ -17,6 +17,7 @@ use rand::distributions::Open01;
 use rand::{thread_rng, Rng};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -433,6 +434,7 @@ const REPLAY_BUFFER_CAPACITY: usize = 20_000;
 const DIRICHLET_ALPHA: f64 = 0.3;
 const DIRICHLET_NOISE_WEIGHT: f32 = 0.25;
 const TEMPERATURE_DROP_PLY: usize = 12;
+const CHECKPOINT_INTERVAL_EPOCHS: usize = 5;
 const EVAL_INTERVAL_EPOCHS: usize = 10;
 const EVAL_GAMES: usize = 20;
 
@@ -944,6 +946,19 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
     }
 }
 
+fn checkpoint_path(base: &Path, epoch: usize) -> PathBuf {
+    let stem = base
+        .file_stem()
+        .expect("save_vars_path must have a file name");
+    let mut name = OsString::from(stem);
+    name.push(format!("_epoch_{epoch}"));
+    if let Some(ext) = base.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    base.with_file_name(name)
+}
+
 pub fn train_ai(
     load_vars_path: Option<PathBuf>,
     save_vars_path: Option<PathBuf>,
@@ -1015,6 +1030,11 @@ pub fn train_ai(
         if let Some(save) = &save_vars_path {
             info!("saving weights to {save:?}");
             mcts.save_vars(save);
+            if epoch.is_multiple_of(CHECKPOINT_INTERVAL_EPOCHS) {
+                let checkpoint = checkpoint_path(save, epoch);
+                info!("saving checkpoint to {checkpoint:?}");
+                mcts.save_vars(&checkpoint);
+            }
         }
         let elapsed = timer.elapsed();
         info!("epoch {epoch} took {elapsed:?}");
@@ -1667,6 +1687,64 @@ mod tests {
         let (v_loaded, p_loaded) = loaded.search().value_and_policy_one(&state);
         assert_eq!(v_trained, v_loaded);
         assert_eq!(p_trained, p_loaded);
+    }
+
+    #[test]
+    fn test_checkpoint_path() {
+        let cases = [
+            ("model.bpk", 0, "model_epoch_0.bpk"),
+            ("weights/model.bpk", 5, "weights/model_epoch_5.bpk"),
+            ("weights/model.ckpt", 10, "weights/model_epoch_10.ckpt"),
+            ("weights/model", 15, "weights/model_epoch_15"),
+            ("weights/model.v1.bpk", 5, "weights/model.v1_epoch_5.bpk"),
+            ("dir.v1/model.bpk", 5, "dir.v1/model_epoch_5.bpk"),
+            ("dir.v1/model", 5, "dir.v1/model_epoch_5"),
+            ("weights/.model", 5, "weights/.model_epoch_5"),
+            ("weights/.model.bpk", 5, "weights/.model_epoch_5.bpk"),
+        ];
+        for (base, epoch, expected) in cases {
+            assert_eq!(
+                checkpoint_path(Path::new(base), epoch),
+                PathBuf::from(expected),
+                "base={base} epoch={epoch}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_checkpoint_save_load_round_trip() {
+        let state = BoardState {
+            board: BoardSquare::<2, 2>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(1, 1), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let device = Device::flex();
+        let mcts1 = Mcts::<2, 2>::new(device.clone());
+        let (v1, p1) = mcts1.search().value_and_policy_one(&state);
+
+        let base_bpk = TempFileGuard::new_bpk("checkpoint_round_trip");
+        let base_no_ext = base_bpk.0.with_extension("");
+
+        for (base, epoch) in [(base_bpk.as_ref(), 5), (base_no_ext.as_path(), 10)] {
+            let ckpt = checkpoint_path(base, epoch);
+            let on_disk = TempFileGuard(ckpt.with_extension("bpk"));
+            let mut mcts2 = Mcts::<2, 2>::new(device.clone());
+            assert_ne!(mcts2.search().value_and_policy_one(&state).0, v1);
+
+            mcts1.save_vars(&ckpt);
+            assert!(
+                on_disk.as_ref().is_file(),
+                "expected checkpoint file at {:?}",
+                on_disk.as_ref()
+            );
+
+            mcts2.load_vars(&ckpt);
+            let (v_loaded, p_loaded) = mcts2.search().value_and_policy_one(&state);
+            assert_eq!(v1, v_loaded);
+            assert_eq!(p1, p_loaded);
+        }
     }
 
     #[test]
