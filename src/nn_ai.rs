@@ -394,7 +394,6 @@ impl MctsParams {
     }
 }
 
-#[derive(Clone)]
 struct Mcts<const W: usize, const H: usize> {
     all_possible_moves: Vec<Move>,
     all_possible_moves_idx: FxHashMap<Move, usize>,
@@ -795,14 +794,6 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
     }
 }
 
-fn should_take_new_model<const W: usize, const H: usize>(
-    _state: &BoardState<W, H>,
-    _old: &Mcts<W, H>,
-    _new: &Mcts<W, H>,
-) -> bool {
-    true
-}
-
 pub fn train_ai(
     load_vars_path: Option<PathBuf>,
     save_vars_path: Option<PathBuf>,
@@ -837,7 +828,6 @@ pub fn train_ai(
         info!("-- begin epoch {epoch}/{epochs}");
 
         let timer = Timer::new();
-        let prev = mcts.clone();
         let (trained, stats) = mcts.train(&state, &mut replay_buffer);
         mcts = trained;
 
@@ -864,16 +854,9 @@ pub fn train_ai(
             .unwrap();
         }
 
-        info!("pitting old vs new model...");
-        if should_take_new_model(&state, &prev, &mcts) {
-            info!("using new model");
-            if let Some(save) = &save_vars_path {
-                info!("saving weights to {save:?}");
-                mcts.save_vars(save);
-            }
-        } else {
-            info!("reverting to old model");
-            mcts = prev;
+        if let Some(save) = &save_vars_path {
+            info!("saving weights to {save:?}");
+            mcts.save_vars(save);
         }
         let elapsed = timer.elapsed();
         info!("epoch {epoch} took {elapsed:?}");
@@ -1193,23 +1176,6 @@ mod tests {
             assert!(actual.is_finite());
             assert!((actual - expected).abs() < 1e-4);
         }
-    }
-
-    #[test]
-    fn test_mcts_clone() {
-        let dev = Device::flex();
-        let state = BoardState {
-            board: presets::mini(),
-            player: Player::White,
-        };
-        let mcts1 = Mcts::new(dev.clone());
-        let mcts2 = Mcts::new(dev);
-        let mcts_clone = mcts1.clone();
-        let (v1, _) = mcts1.value_and_policy_one(&state);
-        let (v2, _) = mcts2.value_and_policy_one(&state);
-        let (v3, _) = mcts_clone.value_and_policy_one(&state);
-        assert_ne!(v1, v2);
-        assert_eq!(v1, v3);
     }
 
     #[test]
