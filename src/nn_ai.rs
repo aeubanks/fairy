@@ -170,17 +170,30 @@ fn add_dirichlet_noise(
     }
 }
 
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum GameOutcome {
+    Win(Player),
+    Draw,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum GameResult {
     Draw,
     Loss,
 }
 
 impl GameResult {
-    fn value(&self) -> f32 {
+    fn value(self) -> f32 {
         match self {
             GameResult::Loss => -1.0,
             GameResult::Draw => 0.0,
+        }
+    }
+
+    fn outcome(self, side_to_move: Player) -> GameOutcome {
+        match self {
+            GameResult::Draw => GameOutcome::Draw,
+            GameResult::Loss => GameOutcome::Win(side_to_move.next()),
         }
     }
 }
@@ -230,7 +243,7 @@ impl<const W: usize, const H: usize> BoardState<W, H> {
 
 enum MctsNode {
     Leaf {
-        v: f32,
+        result: GameResult,
         n: u32,
     },
     Evaluated {
@@ -251,7 +264,8 @@ impl MctsNode {
 
     fn v(&self) -> f32 {
         let ret = match self {
-            MctsNode::Leaf { v, .. } | MctsNode::Evaluated { v, .. } => *v,
+            MctsNode::Leaf { result, .. } => result.value(),
+            MctsNode::Evaluated { v, .. } => *v,
             MctsNode::Parent(p) => p.q / p.n.get() as f32,
         };
         assert!(
@@ -315,6 +329,11 @@ struct MctsExample<const W: usize, const H: usize> {
     state: BoardState<W, H>,
     policy: FxHashMap<Move, f32>,
     reward: f32,
+}
+
+struct SelfPlayGame<const W: usize, const H: usize> {
+    examples: Vec<MctsExample<W, H>>,
+    outcome: GameOutcome,
 }
 
 struct ReplayBuffer<const W: usize, const H: usize> {
@@ -427,6 +446,14 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             params.training_steps_per_epoch > 0,
             "training steps per epoch must be positive"
         );
+        assert!(
+            params.num_games_per_epoch > 0,
+            "num games per epoch must be positive"
+        );
+        assert!(
+            params.num_rollouts_per_state > 0,
+            "num rollouts per state must be positive"
+        );
         let all_possible_moves = all_possible_moves(W as i8, H as i8);
         let mut all_possible_moves_idx = FxHashMap::default();
         for (i, &m) in all_possible_moves.iter().enumerate() {
@@ -525,8 +552,8 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         let mut moves_to_eval = Vec::new();
         for &m in all_legal_moves {
             let next_state = state.make_move(m);
-            if let Some(v) = next_state.game_result(visited).map(|r| r.value()) {
-                children.insert(m, MctsNode::Leaf { v, n: 0 });
+            if let Some(result) = next_state.game_result(visited) {
+                children.insert(m, MctsNode::Leaf { result, n: 0 });
             } else {
                 moves_to_eval.push(m);
                 states_to_eval.push(next_state);
@@ -551,9 +578,9 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         visited: &mut FxHashSet<BoardState<W, H>>,
     ) -> f32 {
         match node {
-            MctsNode::Leaf { v, n } => {
+            MctsNode::Leaf { result, n } => {
                 *n += 1;
-                *v
+                result.value()
             }
             MctsNode::Evaluated { v, policy } => {
                 let v = *v;
@@ -604,11 +631,8 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         state: &BoardState<W, H>,
         visited: &FxHashSet<BoardState<W, H>>,
     ) -> MctsNode {
-        if let Some(res) = state.game_result(visited) {
-            return MctsNode::Leaf {
-                v: res.value(),
-                n: 0,
-            };
+        if let Some(result) = state.game_result(visited) {
+            return MctsNode::Leaf { result, n: 0 };
         }
         let (v, policy) = self.value_and_policy_one(state);
         MctsNode::Parent(MctsParent {
@@ -619,7 +643,7 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         })
     }
 
-    fn get_examples(&self, starting_state: &BoardState<W, H>) -> Vec<MctsExample<W, H>> {
+    fn get_examples(&self, starting_state: &BoardState<W, H>) -> SelfPlayGame<W, H> {
         let mut state = starting_state.clone();
         let mut examples = Vec::<MctsExample<W, H>>::default();
 
@@ -646,15 +670,19 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
                 self.perform_one_rollout(&mut node, &state, &mut visited);
             }
             match node {
-                MctsNode::Leaf { v, n } => {
+                MctsNode::Leaf { result, n } => {
                     assert_ne!(n, 0);
+                    let v = result.value();
                     for e in &mut examples {
                         e.reward = v;
                         if e.state.player != state.player {
                             e.reward *= -1.0;
                         }
                     }
-                    break;
+                    return SelfPlayGame {
+                        examples,
+                        outcome: result.outcome(state.player),
+                    };
                 }
                 MctsNode::Evaluated { .. } => {
                     unreachable!("get_examples only advances to visited nodes")
@@ -675,14 +703,14 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
                 }
             }
         }
-        examples
     }
 }
 
 struct TrainingStats {
-    num_zero_examples: usize,
-    num_pos_one_examples: usize,
-    num_neg_one_examples: usize,
+    white_wins: usize,
+    black_wins: usize,
+    draws: usize,
+    avg_game_length: f64,
     value_loss: f64,
     policy_loss: f64,
 }
@@ -757,48 +785,47 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             .map(usize::from)
             .unwrap_or(1)
             .min(num_games);
-        let new_examples = {
+        let games = {
             let search = self.search();
             let next_game = AtomicUsize::new(0);
             let run_worker = || {
-                let mut examples = Vec::new();
+                let mut games = Vec::new();
                 loop {
                     let g = next_game.fetch_add(1, Ordering::Relaxed);
                     if g >= num_games {
                         break;
                     }
                     info!("game {g}/{num_games}");
-                    examples.extend(search.get_examples(starting_state));
+                    games.push(search.get_examples(starting_state));
                 }
-                examples
+                games
             };
             std::thread::scope(|s| {
                 let handles: Vec<_> = (1..num_threads).map(|_| s.spawn(run_worker)).collect();
-                let mut all_examples = run_worker();
+                let mut all_games = run_worker();
                 for handle in handles {
                     match handle.join() {
-                        Ok(examples) => all_examples.extend(examples),
+                        Ok(games) => all_games.extend(games),
                         Err(payload) => std::panic::resume_unwind(payload),
                     }
                 }
-                all_examples
+                all_games
             })
         };
-        let mut num_zero_examples = 0;
-        let mut num_pos_one_examples = 0;
-        let mut num_neg_one_examples = 0;
-        for e in &new_examples {
-            if e.reward == 0.0 {
-                num_zero_examples += 1
-            } else if e.reward == 1.0 {
-                num_pos_one_examples += 1
-            } else if e.reward == -1.0 {
-                num_neg_one_examples += 1
-            } else {
-                panic!("reward is not -1/0/1");
+        let mut white_wins = 0;
+        let mut black_wins = 0;
+        let mut draws = 0;
+        let mut total_plies = 0;
+        for game in games {
+            match game.outcome {
+                GameOutcome::Win(Player::White) => white_wins += 1,
+                GameOutcome::Win(Player::Black) => black_wins += 1,
+                GameOutcome::Draw => draws += 1,
             }
+            total_plies += game.examples.len();
+            replay_buffer.push(game.examples);
         }
-        replay_buffer.push(new_examples);
+        let avg_game_length = total_plies as f64 / num_games as f64;
         assert!(
             !replay_buffer.is_empty(),
             "replay buffer is empty after self-play"
@@ -829,9 +856,10 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         (
             self,
             TrainingStats {
-                num_zero_examples,
-                num_pos_one_examples,
-                num_neg_one_examples,
+                white_wins,
+                black_wins,
+                draws,
+                avg_game_length,
                 value_loss: total_value_loss / steps,
                 policy_loss: total_policy_loss / steps,
             },
@@ -849,7 +877,15 @@ pub fn train_ai(
     num_games_per_epoch: usize,
     num_rollouts_per_state: usize,
 ) {
-    let mut stats_file = stats_path.map(|p| File::create(p).unwrap());
+    let mut stats_file = stats_path.map(|p| {
+        let mut file = File::create(p).unwrap();
+        writeln!(
+            file,
+            "epoch,value_loss,policy_loss,total_loss,white_wins,black_wins,draws,avg_game_length"
+        )
+        .unwrap();
+        file
+    });
     let mut state = BoardState {
         board: presets::mini(),
         player: Player::White,
@@ -876,14 +912,9 @@ pub fn train_ai(
         let (trained, stats) = mcts.train(&state, &mut replay_buffer);
         mcts = trained;
 
-        info!("num examples with reward  0.0: {}", stats.num_zero_examples);
         info!(
-            "num examples with reward  1.0: {}",
-            stats.num_pos_one_examples
-        );
-        info!(
-            "num examples with reward -1.0: {}",
-            stats.num_neg_one_examples
+            "outcomes: white={} black={} draw={} avg_len={:.1}",
+            stats.white_wins, stats.black_wins, stats.draws, stats.avg_game_length
         );
         info!("value loss:  {}", stats.value_loss);
         info!("policy loss: {}", stats.policy_loss);
@@ -891,10 +922,15 @@ pub fn train_ai(
         if let Some(s) = &mut stats_file {
             writeln!(
                 s,
-                "{},{},{}",
+                "{},{},{},{},{},{},{},{}",
+                epoch,
                 stats.value_loss,
                 stats.policy_loss,
-                stats.value_loss + stats.policy_loss
+                stats.value_loss + stats.policy_loss,
+                stats.white_wins,
+                stats.black_wins,
+                stats.draws,
+                stats.avg_game_length,
             )
             .unwrap();
         }
@@ -916,12 +952,10 @@ pub fn train_ai(
         println!("move {}", visited.len());
         println!("{:?}", state.board);
         if let Some(res) = state.game_result(&visited) {
-            match res {
-                GameResult::Draw => println!("draw"),
-                GameResult::Loss => match state.player {
-                    Player::White => println!("black wins"),
-                    Player::Black => println!("white wins"),
-                },
+            match res.outcome(state.player) {
+                GameOutcome::Draw => println!("draw"),
+                GameOutcome::Win(Player::White) => println!("white wins"),
+                GameOutcome::Win(Player::Black) => println!("black wins"),
             }
             break;
         }
@@ -961,7 +995,9 @@ mod tests {
 
         let dev = Device::flex();
         let mcts = Mcts::new(dev);
-        let examples = mcts.search().get_examples(&state);
+        let game = mcts.search().get_examples(&state);
+        assert_eq!(game.outcome, GameOutcome::Win(Player::White));
+        let examples = game.examples;
         assert_eq!(examples.len(), 1);
         assert_eq!(examples[0].reward, 1.0);
         assert_eq!(examples[0].state.player, Player::White);
@@ -988,7 +1024,9 @@ mod tests {
 
         let dev = Device::flex();
         let mcts = Mcts::new(dev);
-        let examples = mcts.search().get_examples(&state);
+        let game = mcts.search().get_examples(&state);
+        assert_eq!(game.outcome, GameOutcome::Win(Player::Black));
+        let examples = game.examples;
         assert_eq!(examples.len(), 2);
         assert_eq!(examples[0].reward, -1.0);
         assert_eq!(examples[0].state.player, Player::White);
@@ -1031,9 +1069,10 @@ mod tests {
 
         let dev = Device::flex();
         let mcts = Mcts::new(dev);
-        let examples = mcts.search().get_examples(&state);
-        assert_eq!(examples.len(), 4);
-        for e in examples {
+        let game = mcts.search().get_examples(&state);
+        assert_eq!(game.outcome, GameOutcome::Draw);
+        assert_eq!(game.examples.len(), 4);
+        for e in game.examples {
             assert_eq!(e.reward, 0.0);
         }
     }
@@ -1046,9 +1085,10 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(Device::flex(), params);
-        let examples = mcts.search().get_examples(&state);
-        assert_eq!(examples.len(), 4);
-        for e in examples {
+        let game = mcts.search().get_examples(&state);
+        assert_eq!(game.outcome, GameOutcome::Draw);
+        assert_eq!(game.examples.len(), 4);
+        for e in game.examples {
             assert_eq!(e.reward, 0.0);
         }
     }
@@ -1075,7 +1115,9 @@ mod tests {
         let search = mcts.search();
 
         // Reaching stalemate after White's forced push yields a draw example.
-        let examples = search.get_examples(&pre_stalemate);
+        let game = search.get_examples(&pre_stalemate);
+        assert_eq!(game.outcome, GameOutcome::Draw);
+        let examples = game.examples;
         assert_eq!(examples.len(), 1);
         assert_eq!(examples[0].reward, 0.0);
         assert_eq!(examples[0].state.player, Player::White);
@@ -1083,7 +1125,9 @@ mod tests {
         assert_eq!(examples[0].policy[&forced_push], 1.0);
 
         // Starting directly from the already-stalemated state returns no examples.
-        assert!(search.get_examples(&stalemated).is_empty());
+        let stalemated_game = search.get_examples(&stalemated);
+        assert_eq!(stalemated_game.outcome, GameOutcome::Draw);
+        assert!(stalemated_game.examples.is_empty());
     }
 
     #[test]
@@ -1124,7 +1168,13 @@ mod tests {
             MctsNode::Parent(parent) => {
                 assert!(!parent.children.is_empty());
                 for child in parent.children.values() {
-                    assert!(matches!(child, MctsNode::Leaf { v, .. } if *v == 0.0));
+                    assert!(matches!(
+                        child,
+                        MctsNode::Leaf {
+                            result: GameResult::Draw,
+                            ..
+                        }
+                    ));
                 }
             }
             MctsNode::Leaf { .. } | MctsNode::Evaluated { .. } => {
@@ -1144,11 +1194,23 @@ mod tests {
 
         let dev = Device::flex();
         let mcts = Mcts::with_params(dev, MctsParams::for_testing());
-        let examples = mcts.search().get_examples(&state);
+        let game = mcts.search().get_examples(&state);
+        let examples = game.examples;
         assert!(examples.len() > 4);
         assert!(examples.len() <= MAX_DEPTH);
         let first_player = examples[0].state.player;
         let first_reward = examples[0].reward;
+        let expected_first_reward = match game.outcome {
+            GameOutcome::Win(winner) => {
+                if winner == first_player {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            GameOutcome::Draw => 0.0,
+        };
+        assert_eq!(first_reward, expected_first_reward);
         for e in examples {
             let prob_sum = e.policy.iter().fold(0.0, |total, (_, &p)| total + p);
             assert!(prob_sum > 0.99 && prob_sum < 1.01);
@@ -1344,9 +1406,11 @@ mod tests {
 
         let (before_v, _) = mcts.search().value_and_policy_one(&state);
         let (trained, stats) = mcts.train(&state, &mut replay_buffer);
-        assert_eq!(stats.num_pos_one_examples, 1);
-        assert_eq!(stats.num_neg_one_examples, 1);
-        assert_eq!(stats.num_zero_examples, 0);
+        assert_eq!(stats.white_wins, 0);
+        assert_eq!(stats.black_wins, 1);
+        assert_eq!(stats.draws, 0);
+        assert_eq!(stats.white_wins + stats.black_wins + stats.draws, 1);
+        assert_eq!(stats.avg_game_length, 2.0);
         assert!(stats.value_loss.is_finite());
         assert!(stats.policy_loss.is_finite());
         assert_eq!(replay_buffer.examples.len(), 2);
@@ -1357,9 +1421,11 @@ mod tests {
         assert_ne!(before_v, after_v);
 
         let (trained, stats2) = trained.train(&state, &mut replay_buffer);
-        assert_eq!(stats2.num_pos_one_examples, 1);
-        assert_eq!(stats2.num_neg_one_examples, 1);
-        assert_eq!(stats2.num_zero_examples, 0);
+        assert_eq!(stats2.white_wins, 0);
+        assert_eq!(stats2.black_wins, 1);
+        assert_eq!(stats2.draws, 0);
+        assert_eq!(stats2.white_wins + stats2.black_wins + stats2.draws, 1);
+        assert_eq!(stats2.avg_game_length, 2.0);
         assert!(stats2.value_loss.is_finite());
         assert!(stats2.policy_loss.is_finite());
         assert_eq!(replay_buffer.examples.len(), 4);
@@ -1392,12 +1458,48 @@ mod tests {
         let mut replay_buffer = ReplayBuffer::new(num_games * 2);
 
         let (_trained, stats) = mcts.train(&state, &mut replay_buffer);
-        assert_eq!(stats.num_pos_one_examples, num_games);
-        assert_eq!(stats.num_neg_one_examples, num_games);
-        assert_eq!(stats.num_zero_examples, 0);
+        assert_eq!(stats.white_wins, 0);
+        assert_eq!(stats.black_wins, num_games);
+        assert_eq!(stats.draws, 0);
+        assert_eq!(stats.white_wins + stats.black_wins + stats.draws, num_games);
+        assert_eq!(stats.avg_game_length, 2.0);
         assert_eq!(replay_buffer.examples.len(), num_games * 2);
         assert!(stats.value_loss.is_finite());
         assert!(stats.policy_loss.is_finite());
+    }
+
+    #[test]
+    fn test_mcts_train_white_win_and_draw_stats() {
+        let params = MctsParams {
+            num_games_per_epoch: 2,
+            num_rollouts_per_state: 4,
+            training_steps_per_epoch: 1,
+            ..MctsParams::for_testing()
+        };
+
+        let white_win_state = BoardState {
+            board: BoardSquare::<1, 2>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 1), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let mut white_buf = ReplayBuffer::new(16);
+        let (_, white_stats) = Mcts::with_params(Device::flex(), params.clone())
+            .train(&white_win_state, &mut white_buf);
+        assert_eq!(white_stats.white_wins, 2);
+        assert_eq!(white_stats.black_wins, 0);
+        assert_eq!(white_stats.draws, 0);
+        assert_eq!(white_stats.avg_game_length, 1.0);
+
+        let draw_state = forced_cycle_state();
+        let mut draw_buf = ReplayBuffer::new(16);
+        let (_, draw_stats) =
+            Mcts::with_params(Device::flex(), params).train(&draw_state, &mut draw_buf);
+        assert_eq!(draw_stats.white_wins, 0);
+        assert_eq!(draw_stats.black_wins, 0);
+        assert_eq!(draw_stats.draws, 2);
+        assert_eq!(draw_stats.avg_game_length, 4.0);
     }
 
     struct TempFileGuard(PathBuf);
@@ -1635,7 +1737,13 @@ mod tests {
         let leaf = &child_parent.children[&black_move];
         assert_eq!(leaf.n(), 1);
         assert_eq!(leaf.v(), -1.0);
-        assert!(matches!(leaf, MctsNode::Leaf { .. }));
+        assert!(matches!(
+            leaf,
+            MctsNode::Leaf {
+                result: GameResult::Loss,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1793,14 +1901,23 @@ mod tests {
         };
         let (m_a, m_b, m_c) = (mv(0, 0, 0, 1), mv(0, 0, 1, 0), mv(0, 0, 1, 1));
 
+        let make_child = |v: f32, n: u32| {
+            MctsNode::Parent(MctsParent {
+                n: NonZeroU32::new(n).unwrap(),
+                q: v * n as f32,
+                policy: FxHashMap::default(),
+                children: FxHashMap::default(),
+            })
+        };
+
         let parent = MctsParent {
             n: NonZeroU32::new(11).unwrap(),
             q: 0.0,
             policy: FxHashMap::default(),
             children: FxHashMap::from_iter([
-                (m_a, MctsNode::Leaf { v: 0.0, n: 6 }),
-                (m_b, MctsNode::Leaf { v: 0.0, n: 3 }),
-                (m_c, MctsNode::Leaf { v: 0.0, n: 1 }),
+                (m_a, make_child(0.0, 6)),
+                (m_b, make_child(0.0, 3)),
+                (m_c, make_child(0.0, 1)),
             ]),
         };
         let improved_policy = Mcts::<2, 2>::node_improved_policy(&parent);
@@ -1835,10 +1952,7 @@ mod tests {
             n: NonZeroU32::new(11).unwrap(),
             q: 0.0,
             policy: FxHashMap::default(),
-            children: FxHashMap::from_iter([
-                (m_a, MctsNode::Leaf { v: 0.2, n: 5 }),
-                (m_b, MctsNode::Leaf { v: -0.4, n: 5 }),
-            ]),
+            children: FxHashMap::from_iter([(m_a, make_child(0.2, 5)), (m_b, make_child(-0.4, 5))]),
         };
         let tied_policy = Mcts::<2, 2>::node_improved_policy(&tied_parent);
         assert_eq!(tied_parent.best_move(), m_b);
