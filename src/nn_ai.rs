@@ -136,6 +136,11 @@ impl<const W: usize, const H: usize> BoardState<W, H> {
             return Some(GameResult::Draw);
         }
 
+        // if player has no legal moves, consider it a draw (stalemate)
+        if moves::all_legal_moves(&self.board, self.player).is_empty() {
+            return Some(GameResult::Draw);
+        }
+
         // TODO: use tablebase
         None
     }
@@ -491,7 +496,17 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         temp_modified_policy.last().unwrap().0
     }
 
-    fn create_root_node(&self, state: &BoardState<W, H>) -> MctsNode {
+    fn create_root_node(
+        &self,
+        state: &BoardState<W, H>,
+        visited: &FxHashSet<BoardState<W, H>>,
+    ) -> MctsNode {
+        if let Some(res) = state.game_result(visited) {
+            return MctsNode::Leaf {
+                v: res.value(),
+                n: 0,
+            };
+        }
         let (v, policy) = self.value_and_policy_one(state);
         MctsNode::Parent(MctsParent {
             n: NonZeroU32::MIN,
@@ -506,7 +521,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         let mut examples = Vec::<MctsExample<W, H>>::default();
 
         let mut visited = FxHashSet::default();
-        let mut node = self.create_root_node(&state);
+        let mut node = self.create_root_node(&state, &visited);
         loop {
             // perform some rollouts from current depth
             for _ in 0..self.num_rollouts_per_state {
@@ -681,7 +696,7 @@ pub fn train_ai(
     println!("---------------------------");
     println!("playing game...");
     let mut visited = FxHashSet::default();
-    let mut node = mcts.create_root_node(&state);
+    let mut node = mcts.create_root_node(&state, &visited);
     loop {
         println!("move {}", visited.len());
         println!("{:?}", state.board);
@@ -822,6 +837,38 @@ mod tests {
     }
 
     #[test]
+    fn test_get_examples_stalemate() {
+        let board = BoardSquare::<1, 5>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+            (Coord::new(0, 1), Piece::new(Player::White, Type::Pawn)),
+            (Coord::new(0, 3), Piece::new(Player::Black, Type::Pawn)),
+            (Coord::new(0, 4), Piece::new(Player::Black, Type::King)),
+        ]);
+        let pre_stalemate = BoardState {
+            board,
+            player: Player::White,
+        };
+        let forced_push = Move {
+            from: Coord::new(0, 1),
+            to: Coord::new(0, 2),
+        };
+        let stalemated = pre_stalemate.make_move(forced_push);
+
+        let mcts = Mcts::with_params(Device::flex(), MctsParams::for_testing());
+
+        // Reaching stalemate after White's forced push yields a draw example.
+        let examples = mcts.get_examples(&pre_stalemate);
+        assert_eq!(examples.len(), 1);
+        assert_eq!(examples[0].reward, 0.0);
+        assert_eq!(examples[0].state.player, Player::White);
+        assert_eq!(examples[0].policy.len(), 1);
+        assert_eq!(examples[0].policy[&forced_push], 1.0);
+
+        // Starting directly from the already-stalemated state returns no examples.
+        assert!(mcts.get_examples(&stalemated).is_empty());
+    }
+
+    #[test]
     fn test_perform_one_rollout_counts_current_state_toward_max_depth() {
         let state = BoardState {
             board: BoardSquare::<3, 3>::with_pieces(&[
@@ -849,7 +896,7 @@ mod tests {
         assert_eq!(visited.len(), MAX_DEPTH - 1);
 
         let mcts = Mcts::<3, 3>::new(Device::flex());
-        let mut node = mcts.create_root_node(&state);
+        let mut node = mcts.create_root_node(&state, &visited);
         for _ in 0..2 {
             mcts.perform_one_rollout(&mut node, &state, &mut visited);
         }
@@ -957,7 +1004,7 @@ mod tests {
             player: Player::White,
         };
         let mut visited = FxHashSet::default();
-        let mut node = mcts.create_root_node(&state);
+        let mut node = mcts.create_root_node(&state, &visited);
         for _ in 0..20 {
             mcts.perform_one_rollout(&mut node, &state, &mut visited);
         }
@@ -1148,7 +1195,7 @@ mod tests {
         let (v1, _) = mcts.value_and_policy_one(&child_state);
 
         let mut visited = FxHashSet::default();
-        let mut root = mcts.create_root_node(&state);
+        let mut root = mcts.create_root_node(&state, &visited);
         assert_eq!(root.n(), 1);
         assert_eq!(root.v(), v0);
 
@@ -1197,7 +1244,7 @@ mod tests {
         };
         let mcts = Mcts::<2, 2>::new(Device::flex());
         let mut visited = FxHashSet::default();
-        let mut root = mcts.create_root_node(&state);
+        let mut root = mcts.create_root_node(&state, &visited);
 
         mcts.perform_one_rollout(&mut root, &state, &mut visited);
 
