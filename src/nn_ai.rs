@@ -64,26 +64,32 @@ fn flip_move_for_player<const H: usize>(m: Move, player: Player) -> Move {
 }
 
 fn move_probabilities<const W: usize, const H: usize>(
-    v: &[f32],
+    logits: &[f32],
     all_possible_moves: &[Move],
     state: &BoardState<W, H>,
 ) -> FxHashMap<Move, f32> {
-    assert_eq!(v.len(), all_possible_moves.len());
+    assert_eq!(logits.len(), all_possible_moves.len());
     let legal_moves = moves::all_legal_moves(&state.board, state.player)
         .into_iter()
         .collect::<HashSet<_>>();
     let mut ret = FxHashMap::default();
-    let mut total_prob = 0.0;
-    for (&prob, &m) in v.iter().zip(all_possible_moves.iter()) {
+    let mut max_logit = f32::NEG_INFINITY;
+    for (&logit, &m) in logits.iter().zip(all_possible_moves.iter()) {
         // all_possible_moves is always indexed as if the current player is White, so flip if current player is Black
         let actual_move = flip_move_for_player::<H>(m, state.player);
         if legal_moves.contains(&actual_move) {
-            total_prob += prob;
-            ret.insert(actual_move, prob);
+            assert!(logit.is_finite(), "non-finite policy logit: {logit}");
+            max_logit = max_logit.max(logit);
+            ret.insert(actual_move, logit);
         }
     }
+    let mut total_weight = 0.0;
     for p in ret.values_mut() {
-        *p /= total_prob;
+        *p = (*p - max_logit).exp();
+        total_weight += *p;
+    }
+    for p in ret.values_mut() {
+        *p /= total_weight;
     }
     ret
 }
@@ -307,15 +313,12 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         assert_eq!(p_batch, states.len());
 
         let values = vt.into_data().try_to_vec::<f32>().unwrap();
-        let probs = activation::softmax(pt, 1)
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
+        let policy_logits = pt.into_data().try_to_vec::<f32>().unwrap();
 
         states
             .iter()
             .zip(values)
-            .zip(probs.chunks_exact(policy_len))
+            .zip(policy_logits.chunks_exact(policy_len))
             .map(|((state, v), p)| (v, move_probabilities(p, &self.all_possible_moves, state)))
             .collect()
     }
@@ -947,17 +950,64 @@ mod tests {
 
     #[test]
     fn test_value_policy() {
-        let board = presets::los_alamos();
+        let state = BoardState {
+            board: presets::los_alamos(),
+            player: Player::White,
+        };
 
         let dev = Device::flex();
         let mcts = Mcts::new(dev);
-        let (v, p) = mcts.value_and_policy_one(&BoardState {
-            board,
-            player: Player::White,
-        });
+        let (v, p) = mcts.value_and_policy_one(&state);
         assert!((-1.0..=1.0).contains(&v));
         let prob_sum = p.iter().fold(0.0, |total, (_, &p)| total + p);
         assert!(prob_sum > 0.99 && prob_sum < 1.01);
+
+        let xs = boards_to_tensor([(&state.board, state.player)], &mcts.device);
+        let (pt, _) = mcts.model.valid().forward(xs);
+        let raw_logits = pt.into_data().try_to_vec::<f32>().unwrap();
+        let expected = move_probabilities(&raw_logits, &mcts.all_possible_moves, &state);
+        assert_eq!(p, expected);
+    }
+
+    #[test]
+    fn test_move_probabilities_masked_softmax() {
+        let state = BoardState {
+            board: BoardSquare::<2, 2>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(1, 1), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let all_moves = all_possible_moves(2, 2);
+        let m_right = Move {
+            from: Coord::new(0, 0),
+            to: Coord::new(1, 0),
+        };
+        let m_up = Move {
+            from: Coord::new(0, 0),
+            to: Coord::new(0, 1),
+        };
+        let m_diag = Move {
+            from: Coord::new(0, 0),
+            to: Coord::new(1, 1),
+        };
+
+        let mut logits = vec![200.0f32; all_moves.len()];
+        for (i, &m) in all_moves.iter().enumerate() {
+            if m == m_right || m == m_up {
+                logits[i] = -200.0;
+            } else if m == m_diag {
+                logits[i] = -200.0 + 2.0_f32.ln();
+            }
+        }
+
+        let probs = move_probabilities(&logits, &all_moves, &state);
+        assert_eq!(probs.len(), 3);
+        for (m, expected) in [(m_right, 0.25), (m_up, 0.25), (m_diag, 0.5)] {
+            let actual = probs[&m];
+            assert!(actual.is_finite());
+            assert!((actual - expected).abs() < 1e-4);
+        }
     }
 
     #[test]
@@ -1161,14 +1211,16 @@ mod tests {
         assert_eq!(black_p_row[mcts.all_possible_moves_idx[&black_fwd]], 0.0);
         assert_eq!(black_p_row[mcts.all_possible_moves_idx[&black_side]], 0.0);
 
-        assert_eq!(
-            move_probabilities(white_p_row, &mcts.all_possible_moves, &examples[0].state),
-            examples[0].policy
-        );
-        assert_eq!(
-            move_probabilities(black_p_row, &mcts.all_possible_moves, &examples[1].state),
-            examples[1].policy
-        );
+        let assert_probs_close = |row: &[f32], example: &MctsExample<2, 4>| {
+            let logits: Vec<f32> = row.iter().map(|&p| p.ln()).collect();
+            let actual = move_probabilities(&logits, &mcts.all_possible_moves, &example.state);
+            assert_eq!(actual.len(), example.policy.len());
+            for (&m, &expected) in &example.policy {
+                assert!((actual[&m] - expected).abs() < 1e-6);
+            }
+        };
+        assert_probs_close(white_p_row, &examples[0]);
+        assert_probs_close(black_p_row, &examples[1]);
     }
 
     #[test]
