@@ -18,6 +18,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 fn all_possible_moves(width: i8, height: i8) -> Vec<Move> {
@@ -140,37 +141,44 @@ impl<const W: usize, const H: usize> BoardState<W, H> {
     }
 }
 
-struct MctsNode {
-    n: f32,
-    ty: MctsNodeType,
+enum MctsNode {
+    Leaf {
+        v: f32,
+        n: u32,
+    },
+    Evaluated {
+        v: f32,
+        policy: FxHashMap<Move, f32>,
+    },
+    Parent(MctsParent),
 }
 
 impl MctsNode {
-    fn v(&self) -> f32 {
-        let ret = match &self.ty {
-            MctsNodeType::Leaf(v) => *v,
-            MctsNodeType::Parent(c) => c.q / self.n,
-        };
-        if ret < -1.0 {
-            println!("{}", ret);
+    fn n(&self) -> u32 {
+        match self {
+            MctsNode::Leaf { n, .. } => *n,
+            MctsNode::Evaluated { .. } => 0,
+            MctsNode::Parent(p) => p.n.get(),
         }
-        assert!(ret >= -1.0);
-        assert!(ret <= 1.0);
+    }
+
+    fn v(&self) -> f32 {
+        let ret = match self {
+            MctsNode::Leaf { v, .. } | MctsNode::Evaluated { v, .. } => *v,
+            MctsNode::Parent(p) => p.q / p.n.get() as f32,
+        };
+        assert!(
+            (-1.0..=1.0).contains(&ret),
+            "node value out of range: {ret}"
+        );
         ret
     }
 }
 
-enum MctsNodeType {
-    Leaf(f32),
-    Parent(MctsParent),
-}
-
 struct MctsParent {
+    n: NonZeroU32,
     q: f32,
-    visited: bool,
     policy: FxHashMap<Move, f32>,
-    // None -> unexpanded
-    // Some -> expanded
     children: FxHashMap<Move, MctsNode>,
 }
 
@@ -361,13 +369,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         for &m in all_legal_moves {
             let next_state = state.make_move(m);
             if let Some(v) = next_state.game_result(visited).map(|r| r.value()) {
-                children.insert(
-                    m,
-                    MctsNode {
-                        n: 1.0,
-                        ty: MctsNodeType::Leaf(v),
-                    },
-                );
+                children.insert(m, MctsNode::Leaf { v, n: 0 });
             } else {
                 moves_to_eval.push(m);
                 states_to_eval.push(next_state);
@@ -379,31 +381,25 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             .into_iter()
             .zip(moves_to_eval)
         {
-            children.insert(
-                m,
-                MctsNode {
-                    n: 1.0,
-                    ty: MctsNodeType::Parent(MctsParent {
-                        visited: false,
-                        q: v,
-                        policy,
-                        children: Default::default(),
-                    }),
-                },
-            );
+            children.insert(m, MctsNode::Evaluated { v, policy });
         }
 
         children
     }
 
     fn best_move(&self, node: &MctsNode) -> Move {
-        match &node.ty {
-            MctsNodeType::Leaf(_) => panic!("evaluating leaf node?"),
-            MctsNodeType::Parent(parent) => {
+        match node {
+            MctsNode::Leaf { .. } => panic!("evaluating leaf node?"),
+            MctsNode::Evaluated { .. } => panic!("evaluating unvisited node?"),
+            MctsNode::Parent(parent) => {
                 *parent
                     .children
                     .iter()
-                    .max_by(|(_, c1), (_, c2)| (-c1.v()).total_cmp(&(-c2.v())))
+                    .max_by(|(_, c1), (_, c2)| {
+                        c1.n()
+                            .cmp(&c2.n())
+                            .then_with(|| (-c1.v()).total_cmp(&(-c2.v())))
+                    })
                     .unwrap()
                     .0
             }
@@ -416,94 +412,93 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         state: &BoardState<W, H>,
         visited: &mut FxHashSet<BoardState<W, H>>,
     ) -> f32 {
-        let q = match &mut node.ty {
-            MctsNodeType::Leaf(v) => *v,
-            MctsNodeType::Parent(parent) => {
+        match node {
+            MctsNode::Leaf { v, n } => {
+                *n += 1;
+                *v
+            }
+            MctsNode::Evaluated { v, policy } => {
+                let v = *v;
+                let policy = std::mem::take(policy);
+                *node = MctsNode::Parent(MctsParent {
+                    n: NonZeroU32::MIN,
+                    q: v,
+                    policy,
+                    children: Default::default(),
+                });
+                v
+            }
+            MctsNode::Parent(parent) => {
                 let all_legal_moves = moves::all_legal_moves(&state.board, state.player);
-                let q = if parent.visited {
-                    assert!(visited.insert(state.clone()));
-                    if parent.children.is_empty() {
-                        parent.children =
-                            self.expand_node_children(state, &all_legal_moves, visited);
-                    };
-                    let n_sqrt = node.n.sqrt();
-                    let u = |m: Move| -> f32 {
-                        let child = parent.children.get(&m).unwrap();
-                        -child.v() + self.exploration_factor * parent.policy[&m] * n_sqrt / child.n
-                    };
-                    let best_move = all_legal_moves
-                        .iter()
-                        .copied()
-                        .max_by(|a, b| u(*a).total_cmp(&u(*b)))
-                        .unwrap();
-
-                    let next_state = state.make_move(best_move);
-                    let q = -self.perform_one_rollout(
-                        parent.children.get_mut(&best_move).unwrap(),
-                        &next_state,
-                        visited,
-                    );
-                    assert!(visited.remove(state));
-                    q
-                } else {
-                    parent.visited = true;
-                    parent.q / node.n
-                    // TODO: node.v()
+                assert!(visited.insert(state.clone()));
+                if parent.children.is_empty() {
+                    parent.children = self.expand_node_children(state, &all_legal_moves, visited);
+                }
+                let n_sqrt = (parent.n.get() as f32).sqrt();
+                let u = |m: Move| -> f32 {
+                    let child = &parent.children[&m];
+                    -child.v()
+                        + self.exploration_factor * parent.policy[&m] * n_sqrt
+                            / (1.0 + child.n() as f32)
                 };
+                let best_move = all_legal_moves
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| u(*a).total_cmp(&u(*b)))
+                    .unwrap();
+
+                let next_state = state.make_move(best_move);
+                let q = -self.perform_one_rollout(
+                    parent.children.get_mut(&best_move).unwrap(),
+                    &next_state,
+                    visited,
+                );
+                assert!(visited.remove(state));
                 parent.q += q;
+                parent.n = parent.n.checked_add(1).unwrap();
                 q
             }
-        };
-
-        node.n += 1.0;
-        q
+        }
     }
 
     fn node_improved_policy(node: &MctsParent) -> FxHashMap<Move, f32> {
-        let adjusted_children = node
-            .children
+        let total_n: u32 = node.children.values().map(MctsNode::n).sum();
+        assert!(total_n > 0);
+        debug_assert_eq!(total_n, node.n.get() - 1);
+        let total_n = total_n as f32;
+        node.children
             .iter()
-            .map(|(m, c)| (*m, c.n))
-            .collect::<Vec<_>>();
-        let total_n = adjusted_children.iter().fold(0.0, |a, b| a + b.1);
-        adjusted_children
-            .into_iter()
-            .map(|(m, n)| (m, n / total_n))
+            .map(|(&m, c)| (m, c.n() as f32 / total_n))
             .collect()
     }
 
     fn random_move(policy: &FxHashMap<Move, f32>, temperature: f32) -> Move {
         let inv_temp = 1.0 / temperature;
-        let mut temp_modified_policy = policy
+        let temp_modified_policy: Vec<(Move, f32)> = policy
             .iter()
+            .filter(|(_, &p)| p > 0.0)
             .map(|(&m, &p)| (m, p.powf(inv_temp)))
-            .collect::<Vec<_>>();
+            .collect();
         let sum_prob: f32 = temp_modified_policy.iter().map(|&(_, p)| p).sum();
-        for (_, p) in &mut temp_modified_policy {
-            *p /= sum_prob;
-        }
-        let mut rand: f32 = thread_rng().gen_range(0.0..1.0);
+        assert!(sum_prob > 0.0);
+        let mut rand: f32 = thread_rng().gen_range(0.0..sum_prob);
         for &(m, p) in &temp_modified_policy {
-            rand -= p;
-            if rand <= 0.0 {
+            if rand < p {
                 return m;
             }
+            rand -= p;
         }
-        dbg!(&temp_modified_policy);
-        panic!("random_move: probabilities didn't sum to 1.0?");
+        temp_modified_policy.last().unwrap().0
     }
 
     fn create_root_node(&self, state: &BoardState<W, H>) -> MctsNode {
         let (v, policy) = self.value_and_policy_one(state);
-        MctsNode {
-            n: 1.0,
-            ty: MctsNodeType::Parent(MctsParent {
-                visited: false,
-                q: v,
-                policy,
-                children: Default::default(),
-            }),
-        }
+        MctsNode::Parent(MctsParent {
+            n: NonZeroU32::MIN,
+            q: v,
+            policy,
+            children: Default::default(),
+        })
     }
 
     fn get_examples(&self, starting_state: &BoardState<W, H>) -> Vec<MctsExample<W, H>> {
@@ -517,10 +512,10 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             for _ in 0..self.num_rollouts_per_state {
                 self.perform_one_rollout(&mut node, &state, &mut visited);
             }
-            match node.ty {
-                MctsNodeType::Leaf(v) => {
+            match node {
+                MctsNode::Leaf { v, n } => {
+                    assert_ne!(n, 0);
                     for e in &mut examples {
-                        assert_ne!(node.n, 0.0);
                         e.reward = v;
                         if e.state.player != state.player {
                             e.reward *= -1.0;
@@ -528,7 +523,10 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                     }
                     break;
                 }
-                MctsNodeType::Parent(mut parent) => {
+                MctsNode::Evaluated { .. } => {
+                    unreachable!("get_examples only advances to visited nodes")
+                }
+                MctsNode::Parent(mut parent) => {
                     let improved_policy = Self::node_improved_policy(&parent);
                     let m = Self::random_move(&improved_policy, 0.5);
                     let next_state = state.make_move(m);
@@ -703,9 +701,10 @@ pub fn train_ai(
         let m = mcts.best_move(&node);
         assert!(visited.insert(state.clone()));
         state = state.make_move(m);
-        node = match node.ty {
-            MctsNodeType::Leaf(_) => panic!("evaluating leaf node?"),
-            MctsNodeType::Parent(mut parent) => parent.children.remove(&m).unwrap(),
+        node = match node {
+            MctsNode::Leaf { .. } => panic!("evaluating leaf node?"),
+            MctsNode::Evaluated { .. } => panic!("evaluating unvisited node?"),
+            MctsNode::Parent(mut parent) => parent.children.remove(&m).unwrap(),
         };
     }
 }
@@ -855,14 +854,16 @@ mod tests {
             mcts.perform_one_rollout(&mut node, &state, &mut visited);
         }
 
-        match &node.ty {
-            MctsNodeType::Parent(parent) => {
+        match &node {
+            MctsNode::Parent(parent) => {
                 assert!(!parent.children.is_empty());
                 for child in parent.children.values() {
-                    assert!(matches!(child.ty, MctsNodeType::Leaf(v) if v == 0.0));
+                    assert!(matches!(child, MctsNode::Leaf { v, .. } if *v == 0.0));
                 }
             }
-            MctsNodeType::Leaf(_) => panic!("expected root node to remain a parent"),
+            MctsNode::Leaf { .. } | MctsNode::Evaluated { .. } => {
+                panic!("expected root node to remain a parent")
+            }
         }
         assert_eq!(visited.len(), MAX_DEPTH - 1);
         assert!(!visited.contains(&state));
@@ -1121,5 +1122,115 @@ mod tests {
             move_probabilities(black_p_row, &mcts.all_possible_moves, &examples[1].state),
             examples[1].policy
         );
+    }
+
+    #[test]
+    fn test_rollout_visit_counts_and_value_averages() {
+        let state = BoardState {
+            board: BoardSquare::<1, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let white_move = Move {
+            from: Coord::new(0, 0),
+            to: Coord::new(0, 1),
+        };
+        let black_move = Move {
+            from: Coord::new(0, 2),
+            to: Coord::new(0, 1),
+        };
+        let child_state = state.make_move(white_move);
+
+        let mcts = Mcts::<1, 3>::new(Device::flex());
+        let (v0, _) = mcts.value_and_policy_one(&state);
+        let (v1, _) = mcts.value_and_policy_one(&child_state);
+
+        let mut visited = FxHashSet::default();
+        let mut root = mcts.create_root_node(&state);
+        assert_eq!(root.n(), 1);
+        assert_eq!(root.v(), v0);
+
+        // Rollout 1 expands root immediately and promotes the single child without double-counting.
+        let q1 = mcts.perform_one_rollout(&mut root, &state, &mut visited);
+        assert_eq!(q1, -v1);
+        assert_eq!(root.n(), 2);
+        assert!((root.v() - (v0 - v1) / 2.0).abs() < 1e-6);
+        let MctsNode::Parent(parent) = &root else {
+            panic!("expected root to remain Parent");
+        };
+        assert_eq!(parent.children.len(), 1);
+        let child = &parent.children[&white_move];
+        assert_eq!(child.n(), 1);
+        assert_eq!(child.v(), v1);
+        assert!(matches!(child, MctsNode::Parent(_)));
+
+        // Rollout 2 expands the child to the terminal black capture (-1.0 for White -> +1.0 for Black).
+        let q2 = mcts.perform_one_rollout(&mut root, &state, &mut visited);
+        assert_eq!(q2, -1.0);
+        assert_eq!(root.n(), 3);
+        assert!((root.v() - (v0 - v1 - 1.0) / 3.0).abs() < 1e-6);
+        let MctsNode::Parent(parent) = &root else {
+            panic!("expected root to remain Parent");
+        };
+        let child = &parent.children[&white_move];
+        assert_eq!(child.n(), 2);
+        assert!((child.v() - (v1 + 1.0) / 2.0).abs() < 1e-6);
+        let MctsNode::Parent(child_parent) = child else {
+            panic!("expected child to be Parent");
+        };
+        let leaf = &child_parent.children[&black_move];
+        assert_eq!(leaf.n(), 1);
+        assert_eq!(leaf.v(), -1.0);
+        assert!(matches!(leaf, MctsNode::Leaf { .. }));
+    }
+
+    #[test]
+    fn test_unvisited_children_zero_policy_and_never_sampled() {
+        let state = BoardState {
+            board: BoardSquare::<2, 2>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(1, 1), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let mcts = Mcts::<2, 2>::new(Device::flex());
+        let mut visited = FxHashSet::default();
+        let mut root = mcts.create_root_node(&state);
+
+        mcts.perform_one_rollout(&mut root, &state, &mut visited);
+
+        let MctsNode::Parent(parent) = &root else {
+            panic!("expected root to remain Parent");
+        };
+        assert_eq!(parent.children.len(), 3);
+        let total_child_n: u32 = parent.children.values().map(MctsNode::n).sum();
+        assert_eq!(total_child_n, 1);
+        assert_eq!(root.n(), 2);
+
+        let improved_policy = Mcts::<2, 2>::node_improved_policy(parent);
+        let mut visited_move = None;
+        let mut unvisited_count = 0;
+        for (&m, child) in &parent.children {
+            if child.n() == 0 {
+                unvisited_count += 1;
+                assert_eq!(improved_policy[&m], 0.0);
+            } else {
+                assert_eq!(child.n(), 1);
+                assert_eq!(improved_policy[&m], 1.0);
+                visited_move = Some(m);
+            }
+        }
+        assert_eq!(unvisited_count, 2);
+        let visited_move = visited_move.unwrap();
+        assert_eq!(mcts.best_move(&root), visited_move);
+
+        for _ in 0..64 {
+            assert_eq!(
+                Mcts::<2, 2>::random_move(&improved_policy, 0.5),
+                visited_move
+            );
+        }
     }
 }
