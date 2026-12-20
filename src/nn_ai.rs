@@ -22,7 +22,8 @@ use std::fs::File;
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 fn all_possible_moves_idx(width: i8, height: i8) -> FxHashMap<Move, usize> {
     let offsets = {
@@ -433,6 +434,11 @@ const CHECKPOINT_INTERVAL_EPOCHS: usize = 5;
 const EVAL_INTERVAL_EPOCHS: usize = 10;
 const EVAL_GAMES: usize = 20;
 
+fn save_model(model: &PolicyValueNet, p: impl AsRef<Path>) {
+    let mut store = BurnpackStore::from_file(p.as_ref()).overwrite(true);
+    model.save_into(&mut store).unwrap();
+}
+
 impl<const W: usize, const H: usize> Mcts<W, H> {
     #[cfg(test)]
     fn new(device: Device) -> Self {
@@ -473,9 +479,9 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         }
     }
 
+    #[cfg(test)]
     fn save_vars(&self, p: impl AsRef<Path>) {
-        let mut store = BurnpackStore::from_file(p.as_ref()).overwrite(true);
-        self.model.valid().save_into(&mut store).unwrap();
+        save_model(&self.model.valid(), p);
     }
 
     fn load_vars(&mut self, p: impl AsRef<Path>) {
@@ -488,7 +494,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             all_possible_moves_idx: &self.all_possible_moves_idx,
             exploration_factor: self.exploration_factor,
             num_rollouts_per_state: self.num_rollouts_per_state,
-            model: self.model.valid(),
+            model: Arc::new(self.model.valid()),
             device: &self.device,
         }
     }
@@ -498,11 +504,15 @@ struct MctsSearch<'a, const W: usize, const H: usize> {
     all_possible_moves_idx: &'a FxHashMap<Move, usize>,
     exploration_factor: f32,
     num_rollouts_per_state: usize,
-    model: PolicyValueNet,
+    model: Arc<PolicyValueNet>,
     device: &'a Device,
 }
 
 impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
+    fn save_vars(&self, p: impl AsRef<Path>) {
+        save_model(&self.model, p);
+    }
+
     fn value_and_policy(&self, state: &BoardState<W, H>) -> (f32, FxHashMap<Move, f32>) {
         let xs = boards_to_tensor([(&state.board, state.player)], self.device);
 
@@ -742,6 +752,7 @@ struct EvalStats {
     losses: usize,
 }
 
+#[cfg_attr(test, derive(Clone))]
 struct TrainingStats {
     white_wins: usize,
     black_wins: usize,
@@ -814,45 +825,155 @@ impl TrainingRunSummary {
     }
 }
 
+fn encode_training_batch<const W: usize, const H: usize>(
+    examples: &[&MctsExample<W, H>],
+    all_possible_moves_idx: &FxHashMap<Move, usize>,
+    train_device: &Device,
+) -> (Tensor<4>, Tensor<1>, Tensor<2>) {
+    #[cfg(debug_assertions)]
+    for e in examples {
+        assert!(e.reward.is_finite());
+        for p in e.policy.values() {
+            assert!(p.is_finite());
+        }
+    }
+    let boards = boards_to_tensor(
+        examples.iter().map(|e| (&e.state.board, e.state.player)),
+        train_device,
+    );
+
+    let num_examples = examples.len();
+    let num_moves = all_possible_moves_idx.len();
+    let vs: Vec<f32> = examples.iter().map(|e| e.reward).collect();
+    let mut ps = vec![0.0f32; num_examples * num_moves];
+    for (i, e) in examples.iter().enumerate() {
+        let row = &mut ps[i * num_moves..(i + 1) * num_moves];
+        for (&m, &p) in &e.policy {
+            let canonical_move = flip_move_for_player::<H>(m, e.state.player);
+            row[all_possible_moves_idx[&canonical_move]] = p;
+        }
+    }
+
+    (
+        boards,
+        Tensor::from_data(TensorData::new(vs, [num_examples]), train_device),
+        Tensor::from_data(TensorData::new(ps, [num_examples, num_moves]), train_device),
+    )
+}
+
+struct TrainingStepStats {
+    samples_trained: usize,
+    value_loss: f64,
+    policy_loss: f64,
+}
+
+fn run_training_steps(
+    mut model: PolicyValueNet,
+    optim: &mut ModuleOptimizer,
+    learning_rate: f64,
+    training_steps: usize,
+    mut sample_encoded_batch: impl FnMut() -> (usize, Tensor<4>, Tensor<1>, Tensor<2>),
+) -> (PolicyValueNet, TrainingStepStats) {
+    assert!(training_steps > 0, "training steps must be positive");
+    let mut total_value_loss = 0.0;
+    let mut total_policy_loss = 0.0;
+    let mut samples_trained = 0;
+    for _ in 0..training_steps {
+        let (batch_len, xs, target_vs, target_ps) = sample_encoded_batch();
+        samples_trained += batch_len;
+
+        let (ps, vs) = model.forward(xs);
+        let vs_loss = MseLoss::new().forward(vs, target_vs, Reduction::Mean);
+        let ps_loss = -(target_ps * activation::log_softmax(ps, 1))
+            .sum_dim(1)
+            .mean();
+        total_value_loss += vs_loss.clone().into_scalar::<f32>() as f64;
+        total_policy_loss += ps_loss.clone().into_scalar::<f32>() as f64;
+
+        let loss = vs_loss + ps_loss;
+        let grads = loss.backward();
+        let grads = GradientsParams::from_grads(grads, &model);
+        model = optim.step(learning_rate, model, grads);
+    }
+
+    let steps = training_steps as f64;
+    (
+        model,
+        TrainingStepStats {
+            samples_trained,
+            value_loss: total_value_loss / steps,
+            policy_loss: total_policy_loss / steps,
+        },
+    )
+}
+
+#[derive(Default)]
+struct PendingEpochGames {
+    white_wins: usize,
+    black_wins: usize,
+    draws: usize,
+    positions_generated: usize,
+}
+
+impl PendingEpochGames {
+    fn num_games(&self) -> usize {
+        self.white_wins + self.black_wins + self.draws
+    }
+
+    fn record(&mut self, outcome: GameOutcome, positions: usize) {
+        match outcome {
+            GameOutcome::Win(Player::White) => self.white_wins += 1,
+            GameOutcome::Win(Player::Black) => self.black_wins += 1,
+            GameOutcome::Draw => self.draws += 1,
+        }
+        self.positions_generated += positions;
+    }
+}
+
+struct SharedReplay<'a, const W: usize, const H: usize> {
+    buffer: &'a mut ReplayBuffer<W, H>,
+    pending: PendingEpochGames,
+    worker_panicked: bool,
+}
+
+struct StopGuard<'a>(&'a AtomicBool);
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct WorkerGuard<'a, 'buf, const W: usize, const H: usize> {
+    stop: &'a AtomicBool,
+    replay: &'a Mutex<SharedReplay<'buf, W, H>>,
+    condvar: &'a Condvar,
+}
+
+impl<const W: usize, const H: usize> Drop for WorkerGuard<'_, '_, W, H> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.stop.store(true, Ordering::Release);
+            let mut state = self
+                .replay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.worker_panicked = true;
+            drop(state);
+            self.condvar.notify_all();
+        }
+    }
+}
+
 impl<const W: usize, const H: usize> Mcts<W, H> {
     // (board, vs, ps)
+    #[cfg(test)]
     fn examples_to_training_data(
         &self,
         examples: &[&MctsExample<W, H>],
     ) -> (Tensor<4>, Tensor<1>, Tensor<2>) {
-        #[cfg(debug_assertions)]
-        for e in examples {
-            assert!(e.reward.is_finite());
-            for p in e.policy.values() {
-                assert!(p.is_finite());
-            }
-        }
         let train_device = self.device.clone().autodiff();
-        let boards = boards_to_tensor(
-            examples.iter().map(|e| (&e.state.board, e.state.player)),
-            &train_device,
-        );
-
-        let num_examples = examples.len();
-        let num_moves = self.all_possible_moves_idx.len();
-        let vs: Vec<f32> = examples.iter().map(|e| e.reward).collect();
-        let mut ps = vec![0.0f32; num_examples * num_moves];
-        for (i, e) in examples.iter().enumerate() {
-            let row = &mut ps[i * num_moves..(i + 1) * num_moves];
-            for (&m, &p) in &e.policy {
-                let canonical_move = flip_move_for_player::<H>(m, e.state.player);
-                row[self.all_possible_moves_idx[&canonical_move]] = p;
-            }
-        }
-
-        (
-            boards,
-            Tensor::from_data(TensorData::new(vs, [num_examples]), &train_device),
-            Tensor::from_data(
-                TensorData::new(ps, [num_examples, num_moves]),
-                &train_device,
-            ),
-        )
+        encode_training_batch(examples, &self.all_possible_moves_idx, &train_device)
     }
 
     fn best_move(&self, node: &MctsNode) -> Move {
@@ -873,75 +994,181 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             .collect()
     }
 
-    fn train(
-        mut self,
+    fn train_epochs(
+        self,
         starting_state: &BoardState<W, H>,
         replay_buffer: &mut ReplayBuffer<W, H>,
-    ) -> (Self, TrainingStats) {
-        let num_games = self.num_games_per_epoch;
-        let games = {
-            let search = self.search();
-            run_parallel_games(num_games, |g| {
-                info!("game {g}/{num_games}");
-                search.get_examples(starting_state)
-            })
-        };
-        let mut white_wins = 0;
-        let mut black_wins = 0;
-        let mut draws = 0;
-        let mut positions_generated = 0;
-        for game in games {
-            match game.outcome {
-                GameOutcome::Win(Player::White) => white_wins += 1,
-                GameOutcome::Win(Player::Black) => black_wins += 1,
-                GameOutcome::Draw => draws += 1,
+        epochs: usize,
+        mut on_epoch: impl FnMut(usize, &TrainingStats, &MctsSearch<'_, W, H>),
+    ) -> Self {
+        if epochs == 0 {
+            return self;
+        }
+
+        let Self {
+            all_possible_moves_idx,
+            exploration_factor,
+            learning_rate,
+            num_rollouts_per_state,
+            num_games_per_epoch,
+            batch_size,
+            training_steps_per_epoch,
+            mut model,
+            mut optim,
+            device,
+        } = self;
+
+        let num_workers = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .saturating_sub(1)
+            .max(1)
+            .min(epochs.saturating_mul(num_games_per_epoch));
+
+        let replay = Mutex::new(SharedReplay {
+            buffer: replay_buffer,
+            pending: PendingEpochGames::default(),
+            worker_panicked: false,
+        });
+        let condvar = Condvar::new();
+        let latest_model = RwLock::new(Arc::new(model.valid()));
+        let stop = AtomicBool::new(false);
+        let train_device = device.clone().autodiff();
+
+        let model = std::thread::scope(|s| {
+            let stop_guard = StopGuard(&stop);
+            let handles: Vec<_> = (0..num_workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let _worker_guard = WorkerGuard {
+                            stop: &stop,
+                            replay: &replay,
+                            condvar: &condvar,
+                        };
+                        while !stop.load(Ordering::Acquire) {
+                            let worker_model = Arc::clone(&latest_model.read().unwrap());
+
+                            let search = MctsSearch {
+                                all_possible_moves_idx: &all_possible_moves_idx,
+                                exploration_factor,
+                                num_rollouts_per_state,
+                                model: worker_model,
+                                device: &device,
+                            };
+                            let game = search.get_examples(starting_state);
+
+                            let Ok(mut state) = replay.lock() else {
+                                break;
+                            };
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let num_examples = game.examples.len();
+                            state.buffer.push(game.examples);
+                            state.pending.record(game.outcome, num_examples);
+                            drop(state);
+                            condvar.notify_one();
+                        }
+                    })
+                })
+                .collect();
+
+            let mut rng = thread_rng();
+            for epoch in 0..epochs {
+                let Ok(guard) = replay.lock() else {
+                    break;
+                };
+                let Ok(mut state) = condvar.wait_while(guard, |state| {
+                    !state.worker_panicked && state.pending.num_games() < num_games_per_epoch
+                }) else {
+                    break;
+                };
+                if state.worker_panicked {
+                    break;
+                }
+
+                let pending = std::mem::take(&mut state.pending);
+                assert!(
+                    !state.buffer.is_empty(),
+                    "replay buffer is empty after self-play"
+                );
+                assert!(
+                    pending.positions_generated > 0,
+                    "epoch generated zero positions"
+                );
+                if epoch + 1 == epochs {
+                    stop.store(true, Ordering::Release);
+                }
+                drop(state);
+
+                let (updated_model, step_stats) = run_training_steps(
+                    model,
+                    &mut optim,
+                    learning_rate,
+                    training_steps_per_epoch,
+                    || {
+                        let state = replay
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let batch = state.buffer.sample_batch(batch_size, &mut rng);
+                        let batch_len = batch.len();
+                        let (xs, target_vs, target_ps) =
+                            encode_training_batch(&batch, &all_possible_moves_idx, &train_device);
+                        (batch_len, xs, target_vs, target_ps)
+                    },
+                );
+                model = updated_model;
+
+                let valid_model = Arc::new(model.valid());
+                *latest_model.write().unwrap() = Arc::clone(&valid_model);
+
+                let stats = TrainingStats {
+                    white_wins: pending.white_wins,
+                    black_wins: pending.black_wins,
+                    draws: pending.draws,
+                    positions_generated: pending.positions_generated,
+                    training_steps: training_steps_per_epoch,
+                    samples_trained: step_stats.samples_trained,
+                    value_loss: step_stats.value_loss,
+                    policy_loss: step_stats.policy_loss,
+                };
+                let search = MctsSearch {
+                    all_possible_moves_idx: &all_possible_moves_idx,
+                    exploration_factor,
+                    num_rollouts_per_state,
+                    model: valid_model,
+                    device: &device,
+                };
+                on_epoch(epoch, &stats, &search);
             }
-            positions_generated += game.examples.len();
-            replay_buffer.push(game.examples);
+
+            drop(stop_guard);
+            let mut first_panic = None;
+            for handle in handles {
+                if let Err(payload) = handle.join() {
+                    if first_panic.is_none() {
+                        first_panic = Some(payload);
+                    }
+                }
+            }
+            if let Some(payload) = first_panic {
+                std::panic::resume_unwind(payload);
+            }
+            model
+        });
+
+        Self {
+            all_possible_moves_idx,
+            exploration_factor,
+            learning_rate,
+            num_rollouts_per_state,
+            num_games_per_epoch,
+            batch_size,
+            training_steps_per_epoch,
+            model,
+            optim,
+            device,
         }
-        assert!(
-            !replay_buffer.is_empty(),
-            "replay buffer is empty after self-play"
-        );
-
-        let mut rng = thread_rng();
-        let mut total_value_loss = 0.0;
-        let mut total_policy_loss = 0.0;
-        let mut samples_trained = 0;
-        for _ in 0..self.training_steps_per_epoch {
-            let batch = replay_buffer.sample_batch(self.batch_size, &mut rng);
-            samples_trained += batch.len();
-            let (xs, target_vs, target_ps) = self.examples_to_training_data(&batch);
-
-            let (ps, vs) = self.model.forward(xs);
-            let vs_loss = MseLoss::new().forward(vs, target_vs, Reduction::Mean);
-            let ps_loss = -(target_ps * activation::log_softmax(ps, 1))
-                .sum_dim(1)
-                .mean();
-            total_value_loss += vs_loss.clone().into_scalar::<f32>() as f64;
-            total_policy_loss += ps_loss.clone().into_scalar::<f32>() as f64;
-
-            let loss = vs_loss + ps_loss;
-            let grads = loss.backward();
-            let grads = GradientsParams::from_grads(grads, &self.model);
-            self.model = self.optim.step(self.learning_rate, self.model, grads);
-        }
-
-        let training_steps = self.training_steps_per_epoch;
-        let steps = training_steps as f64;
-        (
-            self,
-            TrainingStats {
-                white_wins,
-                black_wins,
-                draws,
-                positions_generated,
-                training_steps,
-                samples_trained,
-                value_loss: total_value_loss / steps,
-                policy_loss: total_policy_loss / steps,
-            },
-        )
     }
 }
 
@@ -998,61 +1225,64 @@ pub fn train_ai(
     let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
     let mut run_summary = TrainingRunSummary::default();
     let train_timer = Timer::new();
-    for epoch in 0..epochs {
-        info!("-- begin epoch {epoch}/{epochs}");
+    let mut epoch_timer = Timer::new();
+    mcts = mcts.train_epochs(
+        &state,
+        &mut replay_buffer,
+        epochs,
+        |epoch, stats, search| {
+            info!("-- epoch {epoch}/{epochs}");
+            run_summary.record_epoch(stats);
 
-        let timer = Timer::new();
-        let (trained, stats) = mcts.train(&state, &mut replay_buffer);
-        mcts = trained;
-        run_summary.record_epoch(&stats);
-
-        info!(
-            "outcomes: white={} black={} draw={} avg_len={:.1}",
-            stats.white_wins,
-            stats.black_wins,
-            stats.draws,
-            stats.avg_game_length()
-        );
-        info!("value loss:  {}", stats.value_loss);
-        info!("policy loss: {}", stats.policy_loss);
-
-        if let Some(s) = &mut stats_file {
-            writeln!(
-                s,
-                "{},{},{},{},{},{},{},{}",
-                epoch,
-                stats.value_loss,
-                stats.policy_loss,
-                stats.value_loss + stats.policy_loss,
+            info!(
+                "outcomes: white={} black={} draw={} avg_len={:.1}",
                 stats.white_wins,
                 stats.black_wins,
                 stats.draws,
-                stats.avg_game_length(),
-            )
-            .unwrap();
-        }
-
-        if let Some(save) = &save_vars_path {
-            info!("saving weights to {save:?}");
-            mcts.save_vars(save);
-            if epoch.is_multiple_of(CHECKPOINT_INTERVAL_EPOCHS) {
-                let checkpoint = checkpoint_path(save, epoch);
-                info!("saving checkpoint to {checkpoint:?}");
-                mcts.save_vars(&checkpoint);
-            }
-        }
-        let elapsed = timer.elapsed();
-        info!("epoch {epoch} took {elapsed:?}");
-
-        if epoch.is_multiple_of(EVAL_INTERVAL_EPOCHS) {
-            let eval = mcts.search().eval_vs_random(&state, EVAL_GAMES);
-            let score = (eval.wins as f64 + 0.5 * eval.draws as f64) / EVAL_GAMES as f64;
-            info!(
-                "eval vs random ({EVAL_GAMES} games): W={} D={} L={} score={:.3}",
-                eval.wins, eval.draws, eval.losses, score
+                stats.avg_game_length()
             );
-        }
-    }
+            info!("value loss:  {}", stats.value_loss);
+            info!("policy loss: {}", stats.policy_loss);
+
+            if let Some(s) = &mut stats_file {
+                writeln!(
+                    s,
+                    "{},{},{},{},{},{},{},{}",
+                    epoch,
+                    stats.value_loss,
+                    stats.policy_loss,
+                    stats.value_loss + stats.policy_loss,
+                    stats.white_wins,
+                    stats.black_wins,
+                    stats.draws,
+                    stats.avg_game_length(),
+                )
+                .unwrap();
+            }
+
+            if let Some(save) = &save_vars_path {
+                info!("saving weights to {save:?}");
+                search.save_vars(save);
+                if epoch.is_multiple_of(CHECKPOINT_INTERVAL_EPOCHS) {
+                    let checkpoint = checkpoint_path(save, epoch);
+                    info!("saving checkpoint to {checkpoint:?}");
+                    search.save_vars(&checkpoint);
+                }
+            }
+            let elapsed = std::mem::replace(&mut epoch_timer, Timer::new()).elapsed();
+            info!("epoch {epoch} took {elapsed:?}");
+
+            if epoch.is_multiple_of(EVAL_INTERVAL_EPOCHS) {
+                let eval = search.eval_vs_random(&state, EVAL_GAMES);
+                let score = (eval.wins as f64 + 0.5 * eval.draws as f64) / EVAL_GAMES as f64;
+                info!(
+                    "eval vs random ({EVAL_GAMES} games): W={} D={} L={} score={:.3}",
+                    eval.wins, eval.draws, eval.losses, score
+                );
+                epoch_timer = Timer::new();
+            }
+        },
+    );
 
     if epochs > 0 {
         let total_elapsed = train_timer.elapsed();
@@ -1519,6 +1749,20 @@ mod tests {
         assert_eq!(seen.len(), 3);
     }
 
+    fn train_one_epoch<const W: usize, const H: usize>(
+        mcts: Mcts<W, H>,
+        starting_state: &BoardState<W, H>,
+        replay_buffer: &mut ReplayBuffer<W, H>,
+    ) -> (Mcts<W, H>, TrainingStats) {
+        let mut recorded = None;
+        let trained = mcts.train_epochs(starting_state, replay_buffer, 1, |epoch, stats, _| {
+            assert_eq!(epoch, 0);
+            assert!(recorded.is_none());
+            recorded = Some(stats.clone());
+        });
+        (trained, recorded.expect("expected on_epoch callback"))
+    }
+
     #[test]
     fn test_mcts_train_smoke() {
         let board = BoardSquare::<1, 3>::with_pieces(&[
@@ -1534,44 +1778,49 @@ mod tests {
             num_rollouts_per_state: 4,
             ..MctsParams::for_testing()
         };
+        let batch_size = params.batch_size;
         let mcts = Mcts::with_params(Device::flex(), params);
         assert!(mcts.optim.to_record().is_empty());
-        let mut replay_buffer = ReplayBuffer::new(16);
+        let mut replay_buffer = ReplayBuffer::new(256);
 
         let (before_v, _) = mcts.search().value_and_policy(&state);
-        let (trained, stats) = mcts.train(&state, &mut replay_buffer);
+        let (trained, stats) = train_one_epoch(mcts, &state, &mut replay_buffer);
         assert_eq!(stats.white_wins, 0);
-        assert_eq!(stats.black_wins, 1);
+        assert!(stats.black_wins >= 1);
         assert_eq!(stats.draws, 0);
-        assert_eq!(stats.white_wins + stats.black_wins + stats.draws, 1);
-        assert_eq!(stats.num_games(), 1);
-        assert_eq!(stats.positions_generated, 2);
+        assert_eq!(stats.num_games(), stats.black_wins);
+        assert_eq!(stats.positions_generated, stats.num_games() * 2);
         assert_eq!(stats.training_steps, 2);
-        assert_eq!(stats.samples_trained, 4);
+        assert_eq!(
+            stats.samples_trained,
+            stats.training_steps * batch_size.min(replay_buffer.len())
+        );
         assert_eq!(stats.avg_game_length(), 2.0);
         assert!(stats.value_loss.is_finite());
         assert!(stats.policy_loss.is_finite());
-        assert_eq!(replay_buffer.len(), 2);
-        assert_eq!(replay_buffer.capacity(), 16);
+        assert_eq!(replay_buffer.len(), stats.positions_generated);
+        assert_eq!(replay_buffer.capacity(), 256);
         let record1 = trained.optim.to_record();
         assert!(!record1.is_empty());
         let (after_v, _) = trained.search().value_and_policy(&state);
         assert!((-1.0..=1.0).contains(&after_v));
         assert_ne!(before_v, after_v);
 
-        let (trained, stats2) = trained.train(&state, &mut replay_buffer);
+        let (trained, stats2) = train_one_epoch(trained, &state, &mut replay_buffer);
         assert_eq!(stats2.white_wins, 0);
-        assert_eq!(stats2.black_wins, 1);
+        assert!(stats2.black_wins >= 1);
         assert_eq!(stats2.draws, 0);
-        assert_eq!(stats2.white_wins + stats2.black_wins + stats2.draws, 1);
-        assert_eq!(stats2.num_games(), 1);
-        assert_eq!(stats2.positions_generated, 2);
+        assert_eq!(stats2.num_games(), stats2.black_wins);
+        assert_eq!(stats2.positions_generated, stats2.num_games() * 2);
         assert_eq!(stats2.training_steps, 2);
-        assert_eq!(stats2.samples_trained, 8);
+        assert_eq!(stats2.samples_trained, stats2.training_steps * batch_size);
         assert_eq!(stats2.avg_game_length(), 2.0);
         assert!(stats2.value_loss.is_finite());
         assert!(stats2.policy_loss.is_finite());
-        assert_eq!(replay_buffer.len(), 4);
+        assert_eq!(
+            replay_buffer.len(),
+            stats.positions_generated + stats2.positions_generated
+        );
         let record2 = trained.optim.to_record();
         assert!(!record2.is_empty());
         assert_eq!(record2.len(), record1.len());
@@ -1633,15 +1882,16 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(Device::flex(), params);
-        let mut replay_buffer = ReplayBuffer::new(num_games * 2);
+        let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
 
-        let (_trained, stats) = mcts.train(&state, &mut replay_buffer);
+        let (_trained, stats) = train_one_epoch(mcts, &state, &mut replay_buffer);
         assert_eq!(stats.white_wins, 0);
-        assert_eq!(stats.black_wins, num_games);
+        assert!(stats.black_wins >= num_games);
         assert_eq!(stats.draws, 0);
-        assert_eq!(stats.white_wins + stats.black_wins + stats.draws, num_games);
+        assert_eq!(stats.num_games(), stats.black_wins);
+        assert_eq!(stats.positions_generated, stats.num_games() * 2);
         assert_eq!(stats.avg_game_length(), 2.0);
-        assert_eq!(replay_buffer.examples.len(), num_games * 2);
+        assert_eq!(replay_buffer.len(), stats.positions_generated);
         assert!(stats.value_loss.is_finite());
         assert!(stats.policy_loss.is_finite());
     }
@@ -1662,22 +1912,181 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let mut white_buf = ReplayBuffer::new(16);
-        let (_, white_stats) = Mcts::with_params(Device::flex(), params.clone())
-            .train(&white_win_state, &mut white_buf);
-        assert_eq!(white_stats.white_wins, 2);
+        let mut white_buf = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
+        let (_, white_stats) = train_one_epoch(
+            Mcts::with_params(Device::flex(), params.clone()),
+            &white_win_state,
+            &mut white_buf,
+        );
+        assert!(white_stats.white_wins >= 2);
         assert_eq!(white_stats.black_wins, 0);
         assert_eq!(white_stats.draws, 0);
+        assert_eq!(white_stats.positions_generated, white_stats.num_games());
         assert_eq!(white_stats.avg_game_length(), 1.0);
+        assert_eq!(white_buf.len(), white_stats.positions_generated);
 
         let draw_state = forced_cycle_state();
-        let mut draw_buf = ReplayBuffer::new(16);
-        let (_, draw_stats) =
-            Mcts::with_params(Device::flex(), params).train(&draw_state, &mut draw_buf);
+        let mut draw_buf = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
+        let (_, draw_stats) = train_one_epoch(
+            Mcts::with_params(Device::flex(), params),
+            &draw_state,
+            &mut draw_buf,
+        );
         assert_eq!(draw_stats.white_wins, 0);
         assert_eq!(draw_stats.black_wins, 0);
-        assert_eq!(draw_stats.draws, 2);
+        assert!(draw_stats.draws >= 2);
+        assert_eq!(draw_stats.positions_generated, draw_stats.num_games() * 4);
         assert_eq!(draw_stats.avg_game_length(), 4.0);
+        assert_eq!(draw_buf.len(), draw_stats.positions_generated);
+    }
+
+    #[test]
+    fn test_run_training_steps_batch_clamping() {
+        let state = BoardState {
+            board: BoardSquare::<1, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let params = MctsParams {
+            batch_size: 4,
+            training_steps_per_epoch: 2,
+            num_rollouts_per_state: 4,
+            ..MctsParams::for_testing()
+        };
+        let mcts = Mcts::with_params(Device::flex(), params);
+        let game1 = mcts.search().get_examples(&state);
+        let game2 = mcts.search().get_examples(&state);
+        assert_eq!(game1.examples.len(), 2);
+        assert_eq!(game2.examples.len(), 2);
+
+        let mut replay_buffer = ReplayBuffer::new(16);
+        let train_device = mcts.device.clone().autodiff();
+        let mut model = mcts.model;
+        let mut optim = mcts.optim;
+        let mut rng = StdRng::seed_from_u64(99);
+
+        for (game, expected_samples) in [(game1, 4), (game2, 8)] {
+            replay_buffer.push(game.examples);
+            let (updated_model, step_stats) = run_training_steps(
+                model,
+                &mut optim,
+                mcts.learning_rate,
+                mcts.training_steps_per_epoch,
+                || {
+                    let batch = replay_buffer.sample_batch(mcts.batch_size, &mut rng);
+                    let (xs, target_vs, target_ps) =
+                        encode_training_batch(&batch, &mcts.all_possible_moves_idx, &train_device);
+                    (batch.len(), xs, target_vs, target_ps)
+                },
+            );
+            model = updated_model;
+            assert_eq!(step_stats.samples_trained, expected_samples);
+            assert!(step_stats.value_loss.is_finite());
+            assert!(step_stats.policy_loss.is_finite());
+        }
+    }
+
+    #[test]
+    fn test_mcts_train_epochs_zero_and_multi_epoch() {
+        let state = BoardState {
+            board: BoardSquare::<1, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let params = MctsParams {
+            num_games_per_epoch: 2,
+            num_rollouts_per_state: 4,
+            ..MctsParams::for_testing()
+        };
+        let mcts = Mcts::with_params(Device::flex(), params);
+        let (before_v, _) = mcts.search().value_and_policy(&state);
+        let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
+
+        let mut called = 0;
+        let mcts = mcts.train_epochs(&state, &mut replay_buffer, 0, |_, _, _| {
+            called += 1;
+        });
+        assert_eq!(called, 0);
+        assert!(replay_buffer.is_empty());
+        assert!(mcts.optim.to_record().is_empty());
+        assert_eq!(mcts.search().value_and_policy(&state).0, before_v);
+
+        let mut seen_epochs = Vec::new();
+        let mut total_positions = 0;
+        let trained = mcts.train_epochs(&state, &mut replay_buffer, 3, |epoch, stats, _| {
+            seen_epochs.push(epoch);
+            assert_eq!(stats.white_wins, 0);
+            assert!(stats.black_wins >= 2);
+            assert_eq!(stats.draws, 0);
+            assert_eq!(stats.positions_generated, stats.num_games() * 2);
+            assert_eq!(stats.avg_game_length(), 2.0);
+            assert!(stats.value_loss.is_finite());
+            assert!(stats.policy_loss.is_finite());
+            total_positions += stats.positions_generated;
+        });
+        assert_eq!(seen_epochs, vec![0, 1, 2]);
+        assert_eq!(replay_buffer.len(), total_positions);
+        assert!(!trained.optim.to_record().is_empty());
+    }
+
+    #[test]
+    fn test_mcts_train_epochs_panic_safety() {
+        let state = BoardState {
+            board: BoardSquare::<1, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let params = MctsParams {
+            num_games_per_epoch: 1,
+            num_rollouts_per_state: 4,
+            training_steps_per_epoch: 1,
+            ..MctsParams::for_testing()
+        };
+        let mcts = Mcts::with_params(Device::flex(), params);
+        let mut replay_buffer = ReplayBuffer::new(256);
+
+        let trainer_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = mcts.train_epochs(&state, &mut replay_buffer, 3, |epoch, _, _| {
+                if epoch == 0 {
+                    panic!("simulated callback panic");
+                }
+            });
+        }));
+        assert!(trainer_panic.is_err());
+
+        let mut guard_buf = ReplayBuffer::<1, 3>::new(16);
+        let replay = Mutex::new(SharedReplay {
+            buffer: &mut guard_buf,
+            pending: PendingEpochGames::default(),
+            worker_panicked: false,
+        });
+        let condvar = Condvar::new();
+        let stop = AtomicBool::new(false);
+
+        std::thread::scope(|s| {
+            let handle = s.spawn(|| {
+                let _worker_guard = WorkerGuard {
+                    stop: &stop,
+                    replay: &replay,
+                    condvar: &condvar,
+                };
+                panic!("simulated worker panic");
+            });
+
+            let state = condvar
+                .wait_while(replay.lock().unwrap(), |state| !state.worker_panicked)
+                .unwrap();
+            assert!(state.worker_panicked);
+            assert!(stop.load(Ordering::Acquire));
+            drop(state);
+            assert!(handle.join().is_err());
+        });
     }
 
     struct TempFileGuard(PathBuf);
@@ -1744,21 +2153,25 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(device.clone(), params);
-        let mut replay_buffer = ReplayBuffer::new(16);
+        let mut replay_buffer = ReplayBuffer::new(256);
 
-        let (trained, _) = mcts.train(&state, &mut replay_buffer);
+        let search_guard = TempFileGuard::new_bpk("mcts_search_save_load_after_train");
+        let trained = mcts.train_epochs(&state, &mut replay_buffer, 1, |_, _, search| {
+            search.save_vars(&search_guard);
+        });
 
         let guard = TempFileGuard::new_bpk("mcts_save_load_after_train");
         // Save immediately after train without calling value_and_policy or valid() first.
         trained.save_vars(&guard);
 
-        let mut loaded = Mcts::<2, 2>::new(device);
-        loaded.load_vars(&guard);
-
         let (v_trained, p_trained) = trained.search().value_and_policy(&state);
-        let (v_loaded, p_loaded) = loaded.search().value_and_policy(&state);
-        assert_eq!(v_trained, v_loaded);
-        assert_eq!(p_trained, p_loaded);
+        for saved in [&guard, &search_guard] {
+            let mut loaded = Mcts::<2, 2>::new(device.clone());
+            loaded.load_vars(saved);
+            let (v_loaded, p_loaded) = loaded.search().value_and_policy(&state);
+            assert_eq!(v_trained, v_loaded);
+            assert_eq!(p_trained, p_loaded);
+        }
     }
 
     #[test]
