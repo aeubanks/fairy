@@ -1,10 +1,11 @@
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use fairy::board::{presets, Board, Move};
 use fairy::coord::Coord;
 use fairy::moves::all_legal_moves;
 use fairy::nn::NNConfigOverrides;
+use fairy::nn_ai::{DrawReason, GameState, GameTermination, NnMove, NnPlayer};
 use fairy::piece::{Type::*, *};
-use fairy::player::Player::*;
+use fairy::player::{Player, Player::*};
 use fairy::tablebase::*;
 use fairy::tablebase::{generate_tablebase, Tablebase};
 use fairy::timer::Timer;
@@ -12,132 +13,219 @@ use fairy::{nn_ai, nn_tablebase};
 use log::info;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-fn play_game(cpu_as_black: bool) -> std::io::Result<()> {
-    fn play_tablebase() -> Tablebase<6, 6> {
-        let mut all_pieces = Vec::new();
-        for ty in [Pawn, Knight, Rook, Queen] {
-            for pl in [White, Black] {
-                all_pieces.push(Piece::new(pl, ty));
-            }
+const DEFAULT_PLAY_ROLLOUTS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
+const DEFAULT_PLAY_EXPLORATION: f32 = 1.0;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum PlaySide {
+    White,
+    Black,
+}
+
+impl From<PlaySide> for Player {
+    fn from(side: PlaySide) -> Self {
+        match side {
+            PlaySide::White => White,
+            PlaySide::Black => Black,
         }
-        let wk = Piece::new(White, King);
-        let bk = Piece::new(Black, King);
-        let mut sets = vec![];
-        for p in &all_pieces {
-            sets.push(PieceSet::new(&[wk, bk, *p]));
-        }
-        generate_tablebase(&sets)
     }
-    let tablebase = play_tablebase();
-    let mut board = presets::los_alamos();
-    let mut player = White;
-    fn read_move(line: &str) -> Option<Move> {
-        let split: Vec<_> = line.split_whitespace().collect();
-        if split.len() != 4 {
-            return None;
+}
+
+enum Opponent<const W: usize, const H: usize> {
+    Human,
+    Cpu {
+        side: Player,
+        tablebase: Tablebase<W, H>,
+    },
+    Nn {
+        side: Player,
+        player: NnPlayer<W, H>,
+    },
+}
+
+fn play_tablebase() -> Tablebase<6, 6> {
+    let mut all_pieces = Vec::new();
+    for ty in [Pawn, Knight, Rook, Queen] {
+        for pl in [White, Black] {
+            all_pieces.push(Piece::new(pl, ty));
         }
-        let a = split[0].parse::<i8>().ok()?;
-        let b = split[1].parse::<i8>().ok()?;
-        let c = split[2].parse::<i8>().ok()?;
-        let d = split[3].parse::<i8>().ok()?;
-        Some(Move {
-            from: Coord::new(a, b),
-            to: Coord::new(c, d),
-        })
     }
+    let wk = Piece::new(White, King);
+    let bk = Piece::new(Black, King);
+    let mut sets = vec![];
+    for p in &all_pieces {
+        sets.push(PieceSet::new(&[wk, bk, *p]));
+    }
+    generate_tablebase(&sets)
+}
+
+fn format_move(m: Move) -> String {
+    format!("{} {} -> {} {}", m.from.x, m.from.y, m.to.x, m.to.y)
+}
+
+fn format_nn_move(nn_move: NnMove) -> String {
+    format!(
+        "NN played {} (eval {:+.2}, visits {}/{})",
+        format_move(nn_move.mv),
+        nn_move.value,
+        nn_move.visits,
+        nn_move.total_visits
+    )
+}
+
+fn read_move(line: &str) -> Option<Move> {
+    let split: Vec<_> = line.split_whitespace().collect();
+    if split.len() != 4 {
+        return None;
+    }
+    let a = split[0].parse::<i8>().ok()?;
+    let b = split[1].parse::<i8>().ok()?;
+    let c = split[2].parse::<i8>().ok()?;
+    let d = split[3].parse::<i8>().ok()?;
+    Some(Move {
+        from: Coord::new(a, b),
+        to: Coord::new(c, d),
+    })
+}
+
+fn write_board(board: &impl Board, output: &mut impl Write) -> std::io::Result<()> {
+    writeln!(output, "------------")?;
+    writeln!(output)?;
+    write!(output, "  ")?;
+    for x in 0..board.width() {
+        write!(output, "{x}")?;
+    }
+    writeln!(output)?;
+    writeln!(output)?;
+    for y in (0..board.height()).rev() {
+        write!(output, "{y} ")?;
+        for x in 0..board.width() {
+            write!(
+                output,
+                "{}",
+                match board.get(Coord::new(x, y)) {
+                    None => '.',
+                    Some(p) => p.char(),
+                }
+            )?;
+        }
+        writeln!(output, " {y}")?;
+    }
+    writeln!(output)?;
+    write!(output, "  ")?;
+    for x in 0..board.width() {
+        write!(output, "{x}")?;
+    }
+    writeln!(output)?;
+    writeln!(output)?;
+    Ok(())
+}
+
+fn play_game_with_io<const W: usize, const H: usize>(
+    mut game: GameState<W, H>,
+    opponent: Opponent<W, H>,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> std::io::Result<()> {
     loop {
-        println!("------------");
-        println!();
-        print!("  ");
-        for x in 0..board.width() {
-            print!("{}", x);
-        }
-        println!();
-        println!();
-        for y in (0..board.height()).rev() {
-            print!("{} ", y);
-            for x in 0..board.width() {
-                print!(
-                    "{}",
-                    match board.get(Coord::new(x, y)) {
-                        None => '.',
-                        Some(p) => p.char(),
-                    }
-                );
+        write_board(game.board(), output)?;
+        if let Some(term) = game.termination() {
+            match term {
+                GameTermination::Win(winner) => writeln!(output, "{winner:?} wins!")?,
+                GameTermination::Draw(DrawReason::Stalemate) => {
+                    writeln!(output, "Draw (stalemate)!")?
+                }
+                GameTermination::Draw(DrawReason::Repetition) => {
+                    writeln!(output, "Draw (repetition)!")?
+                }
+                GameTermination::Draw(DrawReason::MoveLimit) => {
+                    writeln!(output, "Draw (move limit reached)!")?
+                }
             }
-            println!(" {}", y);
-        }
-        println!();
-        print!("  ");
-        for x in 0..board.width() {
-            print!("{}", x);
-        }
-        println!();
-        println!();
-        if board.maybe_king_coord(player).is_none() {
-            println!("{:?} wins!", player.next());
             break;
         }
 
-        println!("{:?} turn", player);
-        if cpu_as_black && player == Black {
-            let rand_move = || {
-                use rand::Rng;
-                println!("randomly moving");
-                let all = all_legal_moves(&board, player);
-                all[rand::thread_rng().gen_range(0..all.len())]
-            };
-            let mut num_pieces = 0;
-            board.foreach_piece(|_, _| num_pieces += 1);
+        let player = game.player();
+        writeln!(output, "{player:?} turn")?;
+        match &opponent {
+            Opponent::Cpu { side, tablebase } if *side == player => {
+                let board = game.board();
+                let mut num_pieces = 0;
+                board.foreach_piece(|_, _| num_pieces += 1);
 
-            let m = if num_pieces > 3 {
-                rand_move()
-            } else {
-                let (m, depth, move_type) = tablebase.result_for_real_board(player, &board);
-                match move_type {
-                    TBMoveType::Win => println!("{} moves until checkmating player", depth),
-                    TBMoveType::Lose => {
-                        println!("{} moves until checkmated by player (optimally)", depth)
-                    }
-                    TBMoveType::Draw => println!("moving to known safe drawn position"),
-                }
-                m
-            };
-            println!("CPU made {:?}", m);
-            board.make_move(m);
-            player = player.next();
-        } else {
-            print!("> ");
-            std::io::stdout().flush()?;
-
-            let mut buf = Default::default();
-            let bytes_read = std::io::stdin().read_line(&mut buf)?;
-
-            let line = buf.trim();
-            if bytes_read == 0 || line == "exit" {
-                break;
-            } else if line == "help" {
-                println!("exit");
-                println!("help");
-                println!("x_from y_from x_to y_to");
-            } else if let Some(m) = read_move(line) {
-                let all_moves = all_legal_moves(&board, player);
-                if all_moves.contains(&m) {
-                    board.make_move(m);
-                    player = player.next();
+                let m = if num_pieces > 3 {
+                    use rand::Rng;
+                    writeln!(output, "randomly moving")?;
+                    let all = all_legal_moves(board, player);
+                    all[rand::thread_rng().gen_range(0..all.len())]
                 } else {
-                    println!("invalid move");
+                    let (m, depth, move_type) = tablebase.result_for_real_board(player, board);
+                    match move_type {
+                        TBMoveType::Win => {
+                            writeln!(output, "{depth} moves until checkmating player")?
+                        }
+                        TBMoveType::Lose => writeln!(
+                            output,
+                            "{depth} moves until checkmated by player (optimally)"
+                        )?,
+                        TBMoveType::Draw => {
+                            writeln!(output, "moving to known safe drawn position")?
+                        }
+                    }
+                    m
+                };
+                writeln!(output, "CPU played {}", format_move(m))?;
+                game.make_move(m);
+            }
+            Opponent::Nn { side, player: nn } if *side == player => {
+                let nn_move = nn
+                    .select_move(&mut game)
+                    .expect("non-terminal position must yield an NN move");
+                writeln!(output, "{}", format_nn_move(nn_move))?;
+                game.make_move(nn_move.mv);
+            }
+            Opponent::Human | Opponent::Cpu { .. } | Opponent::Nn { .. } => {
+                write!(output, "> ")?;
+                output.flush()?;
+
+                let mut buf = String::new();
+                let bytes_read = input.read_line(&mut buf)?;
+
+                let line = buf.trim();
+                if bytes_read == 0 || line == "exit" {
+                    break;
+                } else if line == "help" {
+                    writeln!(output, "exit")?;
+                    writeln!(output, "help")?;
+                    writeln!(output, "x_from y_from x_to y_to")?;
+                } else if let Some(m) = read_move(line) {
+                    let all_moves = all_legal_moves(game.board(), player);
+                    if all_moves.contains(&m) {
+                        game.make_move(m);
+                    } else {
+                        writeln!(output, "invalid move")?;
+                    }
+                } else {
+                    writeln!(output, "invalid input (try \"help\")")?;
                 }
-            } else {
-                println!("invalid input (try \"help\")");
             }
         }
     }
     Ok(())
+}
+
+fn play_game(args: PlayArgs) -> std::io::Result<()> {
+    let opponent = args.into_opponent()?;
+    let game = GameState::new(presets::los_alamos(), White);
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut input = stdin.lock();
+    let mut output = stdout.lock();
+    play_game_with_io(game, opponent, &mut input, &mut output)
 }
 
 fn run_perft() {
@@ -269,6 +357,69 @@ impl NnArgs {
     }
 }
 
+#[derive(Args, Debug, Default, PartialEq)]
+struct PlayArgs {
+    #[arg(long = "cpu", short, group = "opponent")]
+    cpu: bool,
+    #[arg(long = "nn", group = "opponent")]
+    nn: Option<PathBuf>,
+    #[arg(
+        long,
+        value_enum,
+        requires = "opponent",
+        help = "Side played by the human [default: white]"
+    )]
+    side: Option<PlaySide>,
+    // `conflicts_with = "cpu"` is required alongside `requires = "nn"` because clap waives
+    // `requires` on a group member when another member of the exclusive `opponent` group is set.
+    #[arg(
+        long,
+        requires = "nn",
+        conflicts_with = "cpu",
+        help = "Number of MCTS rollouts per move [default: 100]"
+    )]
+    num_rollouts_per_state: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        requires = "nn",
+        conflicts_with = "cpu",
+        value_parser = parse_non_negative_finite_f32,
+        help = "MCTS exploration constant [default: 1.0]"
+    )]
+    exploration_factor: Option<f32>,
+}
+
+impl PlayArgs {
+    fn into_opponent(self) -> std::io::Result<Opponent<6, 6>> {
+        let ai_side = Player::from(self.side.unwrap_or(PlaySide::White)).next();
+        match (self.cpu, self.nn) {
+            (false, None) => Ok(Opponent::Human),
+            (true, None) => Ok(Opponent::Cpu {
+                side: ai_side,
+                tablebase: play_tablebase(),
+            }),
+            (false, Some(path)) => {
+                let rollouts = self.num_rollouts_per_state.unwrap_or(DEFAULT_PLAY_ROLLOUTS);
+                let exploration = self.exploration_factor.unwrap_or(DEFAULT_PLAY_EXPLORATION);
+                let player = NnPlayer::<6, 6>::load(&path, rollouts, exploration)
+                    .map_err(std::io::Error::other)?;
+                info!(
+                    "loaded NN from {:?} with config {:?} (rollouts={}, exploration={})",
+                    path,
+                    player.config(),
+                    rollouts,
+                    exploration
+                );
+                Ok(Opponent::Nn {
+                    side: ai_side,
+                    player,
+                })
+            }
+            (true, Some(_)) => unreachable!("clap group \"opponent\" prevents both --cpu and --nn"),
+        }
+    }
+}
+
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
@@ -330,10 +481,7 @@ enum Command {
         #[arg(long)]
         seed: Option<u64>,
     },
-    Play {
-        #[arg(long = "cpu", short)]
-        cpu_as_black: bool,
-    },
+    Play(PlayArgs),
 }
 
 fn main() -> std::io::Result<()> {
@@ -406,7 +554,7 @@ fn main() -> std::io::Result<()> {
             opening_plies,
             seed,
         ),
-        Play { cpu_as_black } => play_game(cpu_as_black)?,
+        Play(args) => play_game(args)?,
     }
 
     Ok(())
@@ -608,5 +756,218 @@ mod tests {
         assert_eq!(value_head.value_head_hidden_layer_size, Some(nz(32)));
 
         assert!(parse_sub("nn-tablebase-value", &["--policy-head-num-filters", "8"]).is_err());
+    }
+
+    #[test]
+    fn test_play_cli_parsing() {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(["fairy", "play"].into_iter().chain(extra.iter().copied()))
+        };
+        let parse_play = |extra: &[&str]| match parse(extra).unwrap().command {
+            Command::Play(args) => args,
+            _ => panic!("expected Play command"),
+        };
+
+        assert_eq!(parse_play(&[]), PlayArgs::default());
+        for flag in ["--cpu", "-c"] {
+            assert_eq!(
+                parse_play(&[flag]),
+                PlayArgs {
+                    cpu: true,
+                    ..PlayArgs::default()
+                }
+            );
+        }
+        assert_eq!(
+            parse_play(&["--cpu", "--side", "black"]),
+            PlayArgs {
+                cpu: true,
+                side: Some(PlaySide::Black),
+                ..PlayArgs::default()
+            }
+        );
+        assert_eq!(
+            parse_play(&["--nn", "model.bpk"]),
+            PlayArgs {
+                nn: Some(PathBuf::from("model.bpk")),
+                ..PlayArgs::default()
+            }
+        );
+        assert_eq!(
+            parse_play(&[
+                "--nn",
+                "model.bpk",
+                "--side",
+                "black",
+                "--num-rollouts-per-state",
+                "25",
+                "--exploration-factor",
+                "0.0",
+            ]),
+            PlayArgs {
+                cpu: false,
+                nn: Some(PathBuf::from("model.bpk")),
+                side: Some(PlaySide::Black),
+                num_rollouts_per_state: Some(nz(25)),
+                exploration_factor: Some(0.0),
+            }
+        );
+
+        for invalid in [
+            &["--cpu", "--nn", "m.bpk"][..],
+            &["-c", "--nn", "m.bpk"],
+            &["--side", "black"],
+            &["--side", "white"],
+            &["--num-rollouts-per-state", "10"],
+            &["--exploration-factor", "0.5"],
+            &["--cpu", "--num-rollouts-per-state", "10"],
+            &["--cpu", "--exploration-factor", "0.5"],
+            &["--nn", "m.bpk", "--num-rollouts-per-state", "0"],
+            &["--nn", "m.bpk", "--exploration-factor=-0.1"],
+            &["--nn", "m.bpk", "--exploration-factor=NaN"],
+            &["--nn", "m.bpk", "--exploration-factor=inf"],
+            &["--cpu", "--side", "red"],
+            &["--nn", "m.bpk", "--side", "red"],
+        ] {
+            assert!(parse(invalid).is_err(), "expected failure for {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn test_play_game_with_io() {
+        use fairy::board::BoardSquare;
+        use std::io::Cursor;
+
+        let board_3x3 = BoardSquare::<3, 3>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(White, King)),
+            (Coord::new(2, 2), Piece::new(Black, King)),
+        ]);
+
+        // Opponent::Human: invalid input, help, illegal move, legal move, then exit.
+        let mut out = Vec::new();
+        let mut input = Cursor::new("bogus\nhelp\n0 0 2 2\n0 0 1 0\nexit\n");
+        play_game_with_io(
+            GameState::new(board_3x3.clone(), White),
+            Opponent::Human,
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("invalid input (try \"help\")"), "{text}");
+        assert!(text.contains("x_from y_from x_to y_to"), "{text}");
+        assert!(text.contains("invalid move"), "{text}");
+        assert!(text.contains("Black turn"), "{text}");
+
+        // Opponent::Human: EOF ends immediately without error.
+        let mut out = Vec::new();
+        let mut input = Cursor::new("");
+        play_game_with_io(
+            GameState::new(board_3x3, White),
+            Opponent::Human,
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("White turn"));
+
+        // Opponent::Human: stalemate draw after White's forced pawn push on 1x5.
+        let mut out = Vec::new();
+        let mut input = Cursor::new("0 1 0 2\n");
+        let stalemate_board = BoardSquare::<1, 5>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(White, King)),
+            (Coord::new(0, 1), Piece::new(White, Pawn)),
+            (Coord::new(0, 3), Piece::new(Black, Pawn)),
+            (Coord::new(0, 4), Piece::new(Black, King)),
+        ]);
+        play_game_with_io(
+            GameState::new(stalemate_board, White),
+            Opponent::Human,
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("Draw (stalemate)!"));
+
+        // Opponent::Human: repetition draw on 1x6 forced-cycle board.
+        let mut out = Vec::new();
+        let mut input = Cursor::new("0 0 0 1\n0 5 0 4\n0 1 0 0\n0 4 0 5\n");
+        let cycle_board = BoardSquare::<1, 6>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(White, King)),
+            (Coord::new(0, 2), Piece::new(White, Knight)),
+            (Coord::new(0, 3), Piece::new(Black, Knight)),
+            (Coord::new(0, 5), Piece::new(Black, King)),
+        ]);
+        play_game_with_io(
+            GameState::new(cycle_board, White),
+            Opponent::Human,
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        assert!(String::from_utf8(out)
+            .unwrap()
+            .contains("Draw (repetition)!"));
+
+        // Opponent::Cpu with a 1x2 tablebase: AI moves first as White and wins.
+        let wk = Piece::new(White, King);
+        let bk = Piece::new(Black, King);
+        let tb = generate_tablebase::<1, 2>(&[PieceSet::new(&[wk, bk])]);
+        let capture_board =
+            BoardSquare::<1, 2>::with_pieces(&[(Coord::new(0, 0), wk), (Coord::new(0, 1), bk)]);
+        let mut out = Vec::new();
+        let mut input = Cursor::new("");
+        play_game_with_io(
+            GameState::new(capture_board, White),
+            Opponent::Cpu {
+                side: White,
+                tablebase: tb,
+            },
+            &mut input,
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("CPU played 0 0 -> 0 1"), "{text}");
+        assert!(text.contains("White wins!"), "{text}");
+
+        // NN move formatting (positive win eval and normalized +0.00 draw eval).
+        assert_eq!(
+            format_nn_move(NnMove {
+                mv: Move {
+                    from: Coord::new(0, 0),
+                    to: Coord::new(0, 1),
+                },
+                value: 1.0,
+                visits: 2,
+                total_visits: 2,
+            }),
+            "NN played 0 0 -> 0 1 (eval +1.00, visits 2/2)"
+        );
+        assert_eq!(
+            format_nn_move(NnMove {
+                mv: Move {
+                    from: Coord::new(1, 2),
+                    to: Coord::new(2, 3),
+                },
+                value: 0.0,
+                visits: 3,
+                total_visits: 10,
+            }),
+            "NN played 1 2 -> 2 3 (eval +0.00, visits 3/10)"
+        );
+
+        // Missing checkpoint returns io::Error from PlayArgs::into_opponent.
+        let missing =
+            std::env::temp_dir().join(format!("fairy_play_missing_{}.bpk", std::process::id()));
+        let err = PlayArgs {
+            nn: Some(missing),
+            ..PlayArgs::default()
+        }
+        .into_opponent();
+        assert!(err.is_err());
     }
 }

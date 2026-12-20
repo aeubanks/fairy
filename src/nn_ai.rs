@@ -21,7 +21,7 @@ use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -171,6 +171,19 @@ fn add_dirichlet_noise(
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DrawReason {
+    MoveLimit,
+    Repetition,
+    Stalemate,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GameTermination {
+    Win(Player),
+    Draw(DrawReason),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum GameOutcome {
     Win(Player),
     Draw,
@@ -215,30 +228,87 @@ impl<const W: usize, const H: usize> BoardState<W, H> {
         }
     }
 
-    fn game_result(&self, visited: &FxHashSet<BoardState<W, H>>) -> Option<GameResult> {
+    fn termination(&self, visited: &FxHashSet<BoardState<W, H>>) -> Option<GameTermination> {
         // if game is too long, consider it a draw
         if visited.len() >= MAX_DEPTH {
-            return Some(GameResult::Draw);
+            return Some(GameTermination::Draw(DrawReason::MoveLimit));
         }
 
         // if king is captured, player loses
         if self.board.maybe_king_coord(self.player).is_none() {
-            return Some(GameResult::Loss);
+            return Some(GameTermination::Win(self.player.next()));
         }
 
         // if state has been seen this game before, consider it a draw
         if visited.contains(self) {
-            return Some(GameResult::Draw);
+            return Some(GameTermination::Draw(DrawReason::Repetition));
         }
 
         // if player has no legal moves, consider it a draw (stalemate)
         if moves::all_legal_moves(&self.board, self.player).is_empty() {
-            return Some(GameResult::Draw);
+            return Some(GameTermination::Draw(DrawReason::Stalemate));
         }
 
         // TODO: use tablebase
         None
     }
+
+    fn game_result(&self, visited: &FxHashSet<BoardState<W, H>>) -> Option<GameResult> {
+        self.termination(visited).map(|term| match term {
+            GameTermination::Win(winner) => {
+                debug_assert_eq!(winner, self.player.next());
+                GameResult::Loss
+            }
+            GameTermination::Draw(
+                DrawReason::MoveLimit | DrawReason::Repetition | DrawReason::Stalemate,
+            ) => GameResult::Draw,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameState<const W: usize, const H: usize> {
+    state: BoardState<W, H>,
+    visited: FxHashSet<BoardState<W, H>>,
+}
+
+impl<const W: usize, const H: usize> GameState<W, H> {
+    pub fn new(board: BoardSquare<W, H>, player: Player) -> Self {
+        Self {
+            state: BoardState { board, player },
+            visited: FxHashSet::default(),
+        }
+    }
+
+    pub fn board(&self) -> &BoardSquare<W, H> {
+        &self.state.board
+    }
+
+    pub fn player(&self) -> Player {
+        self.state.player
+    }
+
+    pub fn termination(&self) -> Option<GameTermination> {
+        self.state.termination(&self.visited)
+    }
+
+    pub fn make_move(&mut self, m: Move) {
+        assert!(
+            self.termination().is_none(),
+            "cannot make a move in a terminal position"
+        );
+        let next = self.state.make_move(m);
+        let prev = std::mem::replace(&mut self.state, next);
+        assert!(self.visited.insert(prev));
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct NnMove {
+    pub mv: Move,
+    pub value: f32,
+    pub visits: u32,
+    pub total_visits: u32,
 }
 
 enum MctsNode {
@@ -480,17 +550,73 @@ fn load_tensors_into(model: &mut PolicyValueNet, resolved_path: &Path) -> Result
     Ok(())
 }
 
+fn try_load_model<const W: usize, const H: usize>(
+    p: impl AsRef<Path>,
+    num_moves: usize,
+    device: &Device,
+) -> Result<PolicyValueNet, String> {
+    let resolved = resolve_burnpack_path(p.as_ref());
+    let config = read_model_config(&resolved)?;
+    let mut model = PolicyValueNet::new(W, H, num_moves, config, device);
+    load_tensors_into(&mut model, &resolved)
+        .map_err(|err| format!("failed to load model from {}: {err}", resolved.display()))?;
+    Ok(model)
+}
+
 fn load_model<const W: usize, const H: usize>(
     p: impl AsRef<Path>,
     num_moves: usize,
     device: &Device,
 ) -> PolicyValueNet {
-    let resolved = resolve_burnpack_path(p.as_ref());
-    let config = read_model_config(&resolved).unwrap_or_else(|err| panic!("{err}"));
-    let mut model = PolicyValueNet::new(W, H, num_moves, config, device);
-    load_tensors_into(&mut model, &resolved)
-        .unwrap_or_else(|err| panic!("failed to load model from {}: {err}", resolved.display()));
-    model
+    try_load_model::<W, H>(p, num_moves, device).unwrap_or_else(|err| panic!("{err}"))
+}
+
+pub struct NnPlayer<const W: usize, const H: usize> {
+    all_possible_moves_idx: FxHashMap<Move, usize>,
+    exploration_factor: f32,
+    num_rollouts_per_state: NonZeroUsize,
+    model: Arc<PolicyValueNet>,
+    device: Device,
+}
+
+impl<const W: usize, const H: usize> NnPlayer<W, H> {
+    pub fn load(
+        path: impl AsRef<Path>,
+        num_rollouts_per_state: NonZeroUsize,
+        exploration_factor: f32,
+    ) -> Result<Self, String> {
+        if !exploration_factor.is_finite() || exploration_factor < 0.0 {
+            return Err(format!(
+                "exploration_factor must be finite and >= 0.0, got {exploration_factor}"
+            ));
+        }
+        let all_possible_moves_idx = all_possible_moves_idx(W as i8, H as i8);
+        let num_moves = all_possible_moves_idx.len();
+        let device = Device::flex();
+        let model = Arc::new(try_load_model::<W, H>(path, num_moves, &device)?);
+        Ok(Self {
+            all_possible_moves_idx,
+            exploration_factor,
+            num_rollouts_per_state,
+            model,
+            device,
+        })
+    }
+
+    pub fn config(&self) -> NNConfig {
+        self.model.config()
+    }
+
+    pub fn select_move(&self, game: &mut GameState<W, H>) -> Option<NnMove> {
+        let search = MctsSearch {
+            all_possible_moves_idx: &self.all_possible_moves_idx,
+            exploration_factor: self.exploration_factor,
+            num_rollouts_per_state: self.num_rollouts_per_state.get(),
+            model: Arc::clone(&self.model),
+            device: &self.device,
+        };
+        search.search_best_move(&game.state, &mut game.visited)
+    }
 }
 
 fn resolve_train_nn_config(
@@ -735,19 +861,43 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         }
     }
 
+    fn search_best_move(
+        &self,
+        state: &BoardState<W, H>,
+        visited: &mut FxHashSet<BoardState<W, H>>,
+    ) -> Option<NnMove> {
+        let mut node = self.create_node(state, visited);
+        if matches!(node, MctsNode::Leaf { .. }) {
+            return None;
+        }
+        for _ in 0..self.num_rollouts_per_state {
+            self.perform_one_rollout(&mut node, state, visited);
+        }
+        match node {
+            MctsNode::Parent(parent) => {
+                let best = parent.best_move();
+                let child = &parent.children[&best];
+                let value = -child.v();
+                let value = if value == 0.0 { 0.0 } else { value };
+                Some(NnMove {
+                    mv: best,
+                    value,
+                    visits: child.n(),
+                    total_visits: parent.n.get() - 1,
+                })
+            }
+            MctsNode::Leaf { .. } => unreachable!("non-terminal root must remain Parent"),
+        }
+    }
+
     fn select_best_move(
         &self,
         state: &BoardState<W, H>,
         visited: &mut FxHashSet<BoardState<W, H>>,
     ) -> Move {
-        let mut node = self.create_node(state, visited);
-        for _ in 0..self.num_rollouts_per_state {
-            self.perform_one_rollout(&mut node, state, visited);
-        }
-        match node {
-            MctsNode::Parent(parent) => parent.best_move(),
-            MctsNode::Leaf { .. } => unreachable!("non-terminal root must be Parent"),
-        }
+        self.search_best_move(state, visited)
+            .expect("non-terminal root must be Parent")
+            .mv
     }
 
     fn play_vs_random(
@@ -1840,17 +1990,9 @@ mod tests {
         assert!(stalemated_game.examples.is_empty());
     }
 
-    #[test]
-    fn test_perform_one_rollout_counts_current_state_toward_max_depth() {
-        let state = BoardState {
-            board: BoardSquare::<3, 3>::with_pieces(&[
-                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
-                (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
-            ]),
-            player: Player::White,
-        };
+    fn dummy_visited_states(count: usize) -> FxHashSet<BoardState<3, 3>> {
         let mut visited = FxHashSet::default();
-        for mask in 1..MAX_DEPTH {
+        for mask in 1..=count {
             let mut board = BoardSquare::<3, 3>::default();
             for sq in 0..9 {
                 if (mask & (1 << sq)) != 0 {
@@ -1865,7 +2007,20 @@ mod tests {
                 player: Player::White,
             });
         }
-        assert_eq!(visited.len(), MAX_DEPTH - 1);
+        assert_eq!(visited.len(), count);
+        visited
+    }
+
+    #[test]
+    fn test_perform_one_rollout_counts_current_state_toward_max_depth() {
+        let state = BoardState {
+            board: BoardSquare::<3, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let mut visited = dummy_visited_states(MAX_DEPTH - 1);
 
         let mcts = Mcts::<3, 3>::new(Device::flex());
         let search = mcts.search();
@@ -3555,5 +3710,183 @@ mod tests {
         assert_eq!(stats.as_black.games(), 2);
         assert!(stats.total_plies >= 4);
         assert!((0.0..=1.0).contains(&stats.score()));
+    }
+
+    #[test]
+    fn test_nn_player_load_round_trip_and_errors() {
+        let board = BoardSquare::<3, 3>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+            (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
+        ]);
+        let device = Device::flex();
+
+        // Pre-metadata 3x32 checkpoint loads via default fallback.
+        let default_mcts = Mcts::<3, 3>::new(device.clone());
+        let pre_meta_guard = TempFileGuard::new_bpk("nn_player_pre_meta");
+        save_raw_model(&default_mcts.model.valid(), &pre_meta_guard);
+        let pre_meta_player = NnPlayer::<3, 3>::load(&pre_meta_guard, nz(4), 1.0).unwrap();
+        assert_eq!(pre_meta_player.config(), NNConfig::DEFAULT);
+        let mut game = GameState::new(board.clone(), Player::White);
+        let mv = pre_meta_player.select_move(&mut game).unwrap();
+        assert_eq!(mv.total_visits, 4);
+
+        // Custom non-default NNConfig with 0 res blocks loads via both .bpk and extensionless paths.
+        let custom_config = NNConfig {
+            body_num_filters: nz(10),
+            body_num_res_blocks: 0,
+            value_head_num_filters: nz(2),
+            value_head_hidden_layer_size: nz(12),
+            policy_head_num_filters: nz(4),
+        };
+        let custom_mcts = Mcts::<3, 3>::with_params(
+            device,
+            MctsParams {
+                nn_config: custom_config,
+                ..MctsParams::for_testing()
+            },
+        );
+        let custom_guard = TempFileGuard::new_bpk("nn_player_custom");
+        custom_mcts.save_vars(&custom_guard);
+        let custom_no_ext = custom_guard.0.with_extension("");
+
+        let mut expected_game = GameState::new(board.clone(), Player::White);
+        let p_with_ext = NnPlayer::<3, 3>::load(&custom_guard, nz(5), 0.75).unwrap();
+        assert_eq!(p_with_ext.config(), custom_config);
+        let mv_with_ext = p_with_ext.select_move(&mut expected_game).unwrap();
+
+        let p_no_ext = NnPlayer::<3, 3>::load(&custom_no_ext, nz(5), 0.75).unwrap();
+        assert_eq!(p_no_ext.config(), custom_config);
+        let mut game_no_ext = GameState::new(board, Player::White);
+        assert_eq!(p_no_ext.select_move(&mut game_no_ext), Some(mv_with_ext));
+
+        // Missing file returns Err.
+        let missing = TempFileGuard::new_bpk("nn_player_missing");
+        assert!(NnPlayer::<3, 3>::load(&missing, nz(4), 1.0).is_err());
+
+        // Invalid exploration_factor returns Err.
+        for bad_exploration in [-0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                NnPlayer::<3, 3>::load(&custom_guard, nz(4), bad_exploration).is_err(),
+                "expected load error for exploration_factor={bad_exploration}"
+            );
+        }
+    }
+
+    fn test_nn_player<const W: usize, const H: usize>(
+        config: NNConfig,
+        rollouts: usize,
+    ) -> NnPlayer<W, H> {
+        let all_possible_moves_idx = all_possible_moves_idx(W as i8, H as i8);
+        let num_moves = all_possible_moves_idx.len();
+        let device = Device::flex();
+        let model = Arc::new(PolicyValueNet::new(W, H, num_moves, config, &device));
+        NnPlayer {
+            all_possible_moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: nz(rollouts),
+            model,
+            device,
+        }
+    }
+
+    #[test]
+    fn test_nn_player_select_move_and_game_state() {
+        let tiny_config = NNConfig {
+            body_num_filters: nz(4),
+            body_num_res_blocks: 0,
+            value_head_num_filters: nz(2),
+            value_head_hidden_layer_size: nz(4),
+            policy_head_num_filters: nz(2),
+        };
+        let board_3x3 = BoardSquare::<3, 3>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+            (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
+        ]);
+
+        // Legal move + value/visit invariants for White and Black, including 1 rollout.
+        for rollouts in [1usize, 5] {
+            let player = test_nn_player::<3, 3>(tiny_config, rollouts);
+            let mut game = GameState::new(board_3x3.clone(), Player::White);
+            for expected_side in [Player::White, Player::Black] {
+                assert_eq!(game.player(), expected_side);
+                assert_eq!(game.termination(), None);
+                let nn_move = player.select_move(&mut game).unwrap();
+                let legal = moves::all_legal_moves(game.board(), expected_side);
+                assert!(legal.contains(&nn_move.mv));
+                assert!((-1.0..=1.0).contains(&nn_move.value));
+                assert!(nn_move.visits >= 1 && nn_move.visits <= nn_move.total_visits);
+                assert_eq!(nn_move.total_visits, rollouts as u32);
+                game.make_move(nn_move.mv);
+            }
+        }
+
+        // Terminal 1: king capture win.
+        let p_1x2 = test_nn_player::<1, 2>(tiny_config, 2);
+        let mut capture_game = GameState::new(
+            BoardSquare::<1, 2>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 1), Piece::new(Player::Black, Type::King)),
+            ]),
+            Player::White,
+        );
+        let winning_move = p_1x2.select_move(&mut capture_game).unwrap();
+        assert_eq!(
+            winning_move.mv,
+            Move {
+                from: Coord::new(0, 0),
+                to: Coord::new(0, 1),
+            }
+        );
+        assert_eq!(winning_move.value, 1.0);
+        capture_game.make_move(winning_move.mv);
+        assert_eq!(
+            capture_game.termination(),
+            Some(GameTermination::Win(Player::White))
+        );
+        assert_eq!(p_1x2.select_move(&mut capture_game), None);
+
+        // Terminal 2: stalemate draw (and normalized +0.0 value from a drawn child).
+        let p_1x5 = test_nn_player::<1, 5>(tiny_config, 2);
+        let mut stalemate_game = GameState::new(
+            BoardSquare::<1, 5>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 1), Piece::new(Player::White, Type::Pawn)),
+                (Coord::new(0, 3), Piece::new(Player::Black, Type::Pawn)),
+                (Coord::new(0, 4), Piece::new(Player::Black, Type::King)),
+            ]),
+            Player::White,
+        );
+        let draw_move = p_1x5.select_move(&mut stalemate_game).unwrap();
+        assert_eq!(draw_move.value.to_bits(), 0.0_f32.to_bits());
+        stalemate_game.make_move(draw_move.mv);
+        assert_eq!(
+            stalemate_game.termination(),
+            Some(GameTermination::Draw(DrawReason::Stalemate))
+        );
+        assert_eq!(p_1x5.select_move(&mut stalemate_game), None);
+
+        // Terminal 3: repetition draw.
+        let p_1x6 = test_nn_player::<1, 6>(tiny_config, 2);
+        let cycle = forced_cycle_state();
+        let mut rep_game = GameState::new(cycle.board, cycle.player);
+        for _ in 0..4 {
+            let nn_move = p_1x6.select_move(&mut rep_game).unwrap();
+            rep_game.make_move(nn_move.mv);
+        }
+        assert_eq!(
+            rep_game.termination(),
+            Some(GameTermination::Draw(DrawReason::Repetition))
+        );
+        assert_eq!(p_1x6.select_move(&mut rep_game), None);
+
+        // Terminal 4: MAX_DEPTH move limit draw.
+        let p_3x3 = test_nn_player::<3, 3>(tiny_config, 2);
+        let mut depth_game = GameState::new(board_3x3, Player::White);
+        depth_game.visited = dummy_visited_states(MAX_DEPTH);
+        assert_eq!(
+            depth_game.termination(),
+            Some(GameTermination::Draw(DrawReason::MoveLimit))
+        );
+        assert_eq!(p_3x3.select_move(&mut depth_game), None);
     }
 }
