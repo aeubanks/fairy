@@ -460,17 +460,27 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         let mut store = BurnpackStore::from_file(p.as_ref());
         self.model.load_from(&mut store).unwrap();
     }
+
+    fn search(&self) -> MctsSearch<'_, W, H> {
+        MctsSearch {
+            all_possible_moves: &self.all_possible_moves,
+            exploration_factor: self.exploration_factor,
+            num_rollouts_per_state: self.num_rollouts_per_state,
+            model: self.model.valid(),
+            device: &self.device,
+        }
+    }
 }
 
-struct TrainingStats {
-    num_zero_examples: usize,
-    num_pos_one_examples: usize,
-    num_neg_one_examples: usize,
-    value_loss: f64,
-    policy_loss: f64,
+struct MctsSearch<'a, const W: usize, const H: usize> {
+    all_possible_moves: &'a [Move],
+    exploration_factor: f32,
+    num_rollouts_per_state: usize,
+    model: PolicyValueNet,
+    device: &'a Device,
 }
 
-impl<const W: usize, const H: usize> Mcts<W, H> {
+impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
     fn value_and_policy_one(&self, state: &BoardState<W, H>) -> (f32, FxHashMap<Move, f32>) {
         let mut res = self.value_and_policy(std::array::from_ref(state));
         assert_eq!(res.len(), 1);
@@ -481,9 +491,9 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         if states.is_empty() {
             return vec![];
         }
-        let xs = boards_to_tensor(states.iter().map(|s| (&s.board, s.player)), &self.device);
+        let xs = boards_to_tensor(states.iter().map(|s| (&s.board, s.player)), self.device);
 
-        let (pt, vt) = self.model.valid().forward(xs);
+        let (pt, vt) = self.model.forward(xs);
 
         let [v_batch] = vt.dims();
         let [p_batch, policy_len] = pt.dims();
@@ -497,48 +507,8 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             .iter()
             .zip(values)
             .zip(policy_logits.chunks_exact(policy_len))
-            .map(|((state, v), p)| (v, move_probabilities(p, &self.all_possible_moves, state)))
+            .map(|((state, v), p)| (v, move_probabilities(p, self.all_possible_moves, state)))
             .collect()
-    }
-
-    // (board, vs, ps)
-    fn examples_to_training_data(
-        &self,
-        examples: &[&MctsExample<W, H>],
-    ) -> (Tensor<4>, Tensor<1>, Tensor<2>) {
-        #[cfg(debug_assertions)]
-        for e in examples {
-            assert!(e.reward.is_finite());
-            for p in e.policy.values() {
-                assert!(p.is_finite());
-            }
-        }
-        let train_device = self.device.clone().autodiff();
-        let boards = boards_to_tensor(
-            examples.iter().map(|e| (&e.state.board, e.state.player)),
-            &train_device,
-        );
-
-        let num_examples = examples.len();
-        let num_moves = self.all_possible_moves.len();
-        let vs: Vec<f32> = examples.iter().map(|e| e.reward).collect();
-        let mut ps = vec![0.0f32; num_examples * num_moves];
-        for (i, e) in examples.iter().enumerate() {
-            let row = &mut ps[i * num_moves..(i + 1) * num_moves];
-            for (&m, &p) in &e.policy {
-                let canonical_move = flip_move_for_player::<H>(m, e.state.player);
-                row[self.all_possible_moves_idx[&canonical_move]] = p;
-            }
-        }
-
-        (
-            boards,
-            Tensor::from_data(TensorData::new(vs, [num_examples]), &train_device),
-            Tensor::from_data(
-                TensorData::new(ps, [num_examples, num_moves]),
-                &train_device,
-            ),
-        )
     }
 
     #[must_use]
@@ -571,14 +541,6 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         }
 
         children
-    }
-
-    fn best_move(&self, node: &MctsNode) -> Move {
-        match node {
-            MctsNode::Leaf { .. } => panic!("evaluating leaf node?"),
-            MctsNode::Evaluated { .. } => panic!("evaluating unvisited node?"),
-            MctsNode::Parent(parent) => parent.best_move(),
-        }
     }
 
     fn perform_one_rollout(
@@ -634,17 +596,6 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                 q
             }
         }
-    }
-
-    fn node_improved_policy(node: &MctsParent) -> FxHashMap<Move, f32> {
-        let total_n: u32 = node.children.values().map(MctsNode::n).sum();
-        assert!(total_n > 0);
-        debug_assert_eq!(total_n, node.n.get() - 1);
-        let total_n = total_n as f32;
-        node.children
-            .iter()
-            .map(|(&m, c)| (m, c.n() as f32 / total_n))
-            .collect()
     }
 
     fn create_root_node(
@@ -708,7 +659,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                     unreachable!("get_examples only advances to visited nodes")
                 }
                 MctsNode::Parent(mut parent) => {
-                    let improved_policy = Self::node_improved_policy(&parent);
+                    let improved_policy = Mcts::<W, H>::node_improved_policy(&parent);
                     let m =
                         select_self_play_move(&parent, &improved_policy, examples.len(), &mut rng);
                     let next_state = state.make_move(m);
@@ -725,6 +676,75 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         }
         examples
     }
+}
+
+struct TrainingStats {
+    num_zero_examples: usize,
+    num_pos_one_examples: usize,
+    num_neg_one_examples: usize,
+    value_loss: f64,
+    policy_loss: f64,
+}
+
+impl<const W: usize, const H: usize> Mcts<W, H> {
+    // (board, vs, ps)
+    fn examples_to_training_data(
+        &self,
+        examples: &[&MctsExample<W, H>],
+    ) -> (Tensor<4>, Tensor<1>, Tensor<2>) {
+        #[cfg(debug_assertions)]
+        for e in examples {
+            assert!(e.reward.is_finite());
+            for p in e.policy.values() {
+                assert!(p.is_finite());
+            }
+        }
+        let train_device = self.device.clone().autodiff();
+        let boards = boards_to_tensor(
+            examples.iter().map(|e| (&e.state.board, e.state.player)),
+            &train_device,
+        );
+
+        let num_examples = examples.len();
+        let num_moves = self.all_possible_moves.len();
+        let vs: Vec<f32> = examples.iter().map(|e| e.reward).collect();
+        let mut ps = vec![0.0f32; num_examples * num_moves];
+        for (i, e) in examples.iter().enumerate() {
+            let row = &mut ps[i * num_moves..(i + 1) * num_moves];
+            for (&m, &p) in &e.policy {
+                let canonical_move = flip_move_for_player::<H>(m, e.state.player);
+                row[self.all_possible_moves_idx[&canonical_move]] = p;
+            }
+        }
+
+        (
+            boards,
+            Tensor::from_data(TensorData::new(vs, [num_examples]), &train_device),
+            Tensor::from_data(
+                TensorData::new(ps, [num_examples, num_moves]),
+                &train_device,
+            ),
+        )
+    }
+
+    fn best_move(&self, node: &MctsNode) -> Move {
+        match node {
+            MctsNode::Leaf { .. } => panic!("evaluating leaf node?"),
+            MctsNode::Evaluated { .. } => panic!("evaluating unvisited node?"),
+            MctsNode::Parent(parent) => parent.best_move(),
+        }
+    }
+
+    fn node_improved_policy(node: &MctsParent) -> FxHashMap<Move, f32> {
+        let total_n: u32 = node.children.values().map(MctsNode::n).sum();
+        assert!(total_n > 0);
+        debug_assert_eq!(total_n, node.n.get() - 1);
+        let total_n = total_n as f32;
+        node.children
+            .iter()
+            .map(|(&m, c)| (m, c.n() as f32 / total_n))
+            .collect()
+    }
 
     fn train(
         mut self,
@@ -732,9 +752,12 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         replay_buffer: &mut ReplayBuffer<W, H>,
     ) -> (Self, TrainingStats) {
         let mut new_examples = Vec::default();
-        for g in 0..self.num_games_per_epoch {
-            info!("game {g}/{}", self.num_games_per_epoch);
-            new_examples.append(&mut self.get_examples(starting_state));
+        {
+            let search = self.search();
+            for g in 0..self.num_games_per_epoch {
+                info!("game {g}/{}", self.num_games_per_epoch);
+                new_examples.append(&mut search.get_examples(starting_state));
+            }
         }
         let mut num_zero_examples = 0;
         let mut num_pos_one_examples = 0;
@@ -861,8 +884,9 @@ pub fn train_ai(
 
     println!("---------------------------");
     println!("playing game...");
+    let search = mcts.search();
     let mut visited = FxHashSet::default();
-    let mut node = mcts.create_root_node(&state, &visited);
+    let mut node = search.create_root_node(&state, &visited);
     loop {
         println!("move {}", visited.len());
         println!("{:?}", state.board);
@@ -877,7 +901,7 @@ pub fn train_ai(
             break;
         }
         for _ in 0..num_rollouts_per_state {
-            mcts.perform_one_rollout(&mut node, &state, &mut visited);
+            search.perform_one_rollout(&mut node, &state, &mut visited);
         }
         let m = mcts.best_move(&node);
         assert!(visited.insert(state.clone()));
@@ -912,7 +936,7 @@ mod tests {
 
         let dev = Device::flex();
         let mcts = Mcts::new(dev);
-        let examples = mcts.get_examples(&state);
+        let examples = mcts.search().get_examples(&state);
         assert_eq!(examples.len(), 1);
         assert_eq!(examples[0].reward, 1.0);
         assert_eq!(examples[0].state.player, Player::White);
@@ -939,7 +963,7 @@ mod tests {
 
         let dev = Device::flex();
         let mcts = Mcts::new(dev);
-        let examples = mcts.get_examples(&state);
+        let examples = mcts.search().get_examples(&state);
         assert_eq!(examples.len(), 2);
         assert_eq!(examples[0].reward, -1.0);
         assert_eq!(examples[0].state.player, Player::White);
@@ -982,7 +1006,7 @@ mod tests {
 
         let dev = Device::flex();
         let mcts = Mcts::new(dev);
-        let examples = mcts.get_examples(&state);
+        let examples = mcts.search().get_examples(&state);
         assert_eq!(examples.len(), 4);
         for e in examples {
             assert_eq!(e.reward, 0.0);
@@ -997,7 +1021,7 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(Device::flex(), params);
-        let examples = mcts.get_examples(&state);
+        let examples = mcts.search().get_examples(&state);
         assert_eq!(examples.len(), 4);
         for e in examples {
             assert_eq!(e.reward, 0.0);
@@ -1023,9 +1047,10 @@ mod tests {
         let stalemated = pre_stalemate.make_move(forced_push);
 
         let mcts = Mcts::with_params(Device::flex(), MctsParams::for_testing());
+        let search = mcts.search();
 
         // Reaching stalemate after White's forced push yields a draw example.
-        let examples = mcts.get_examples(&pre_stalemate);
+        let examples = search.get_examples(&pre_stalemate);
         assert_eq!(examples.len(), 1);
         assert_eq!(examples[0].reward, 0.0);
         assert_eq!(examples[0].state.player, Player::White);
@@ -1033,7 +1058,7 @@ mod tests {
         assert_eq!(examples[0].policy[&forced_push], 1.0);
 
         // Starting directly from the already-stalemated state returns no examples.
-        assert!(mcts.get_examples(&stalemated).is_empty());
+        assert!(search.get_examples(&stalemated).is_empty());
     }
 
     #[test]
@@ -1064,9 +1089,10 @@ mod tests {
         assert_eq!(visited.len(), MAX_DEPTH - 1);
 
         let mcts = Mcts::<3, 3>::new(Device::flex());
-        let mut node = mcts.create_root_node(&state, &visited);
+        let search = mcts.search();
+        let mut node = search.create_root_node(&state, &visited);
         for _ in 0..2 {
-            mcts.perform_one_rollout(&mut node, &state, &mut visited);
+            search.perform_one_rollout(&mut node, &state, &mut visited);
         }
 
         match &node {
@@ -1093,7 +1119,7 @@ mod tests {
 
         let dev = Device::flex();
         let mcts = Mcts::with_params(dev, MctsParams::for_testing());
-        let examples = mcts.get_examples(&state);
+        let examples = mcts.search().get_examples(&state);
         assert!(examples.len() > 4);
         assert!(examples.len() <= MAX_DEPTH);
         let first_player = examples[0].state.player;
@@ -1122,7 +1148,7 @@ mod tests {
 
         let dev = Device::flex();
         let mcts = Mcts::new(dev);
-        let (v, p) = mcts.value_and_policy_one(&state);
+        let (v, p) = mcts.search().value_and_policy_one(&state);
         assert!((-1.0..=1.0).contains(&v));
         let prob_sum = p.iter().fold(0.0, |total, (_, &p)| total + p);
         assert!(prob_sum > 0.99 && prob_sum < 1.01);
@@ -1179,11 +1205,12 @@ mod tests {
     fn test_mcts_white_black() {
         let dev = Device::flex();
         let mcts = Mcts::new(dev);
-        let (v1, _) = mcts.value_and_policy_one(&BoardState {
+        let search = mcts.search();
+        let (v1, _) = search.value_and_policy_one(&BoardState {
             board: presets::mini(),
             player: Player::White,
         });
-        let (v2, _) = mcts.value_and_policy_one(&BoardState {
+        let (v2, _) = search.value_and_policy_one(&BoardState {
             board: presets::mini(),
             player: Player::Black,
         });
@@ -1201,10 +1228,11 @@ mod tests {
             ]),
             player: Player::White,
         };
+        let search = mcts.search();
         let mut visited = FxHashSet::default();
-        let mut node = mcts.create_root_node(&state, &visited);
+        let mut node = search.create_root_node(&state, &visited);
         for _ in 0..20 {
-            mcts.perform_one_rollout(&mut node, &state, &mut visited);
+            search.perform_one_rollout(&mut node, &state, &mut visited);
         }
         assert_eq!(
             mcts.best_move(&node),
@@ -1289,7 +1317,7 @@ mod tests {
         assert!(mcts.optim.to_record().is_empty());
         let mut replay_buffer = ReplayBuffer::new(16);
 
-        let (before_v, _) = mcts.value_and_policy_one(&state);
+        let (before_v, _) = mcts.search().value_and_policy_one(&state);
         let (trained, stats) = mcts.train(&state, &mut replay_buffer);
         assert_eq!(stats.num_pos_one_examples, 1);
         assert_eq!(stats.num_neg_one_examples, 1);
@@ -1299,7 +1327,7 @@ mod tests {
         assert_eq!(replay_buffer.examples.len(), 2);
         let record1 = trained.optim.to_record();
         assert!(!record1.is_empty());
-        let (after_v, _) = trained.value_and_policy_one(&state);
+        let (after_v, _) = trained.search().value_and_policy_one(&state);
         assert!((-1.0..=1.0).contains(&after_v));
         assert_ne!(before_v, after_v);
 
@@ -1314,7 +1342,7 @@ mod tests {
         assert!(!record2.is_empty());
         assert_eq!(record2.len(), record1.len());
         assert_ne!(record1.into_bytes().unwrap(), record2.into_bytes().unwrap());
-        let (after_v2, _) = trained.value_and_policy_one(&state);
+        let (after_v2, _) = trained.search().value_and_policy_one(&state);
         assert!((-1.0..=1.0).contains(&after_v2));
         assert_ne!(after_v, after_v2);
     }
@@ -1353,8 +1381,8 @@ mod tests {
         let mcts1 = Mcts::new(device.clone());
         let mut mcts2 = Mcts::new(device);
 
-        let (v1, p1) = mcts1.value_and_policy_one(&state);
-        let (v2, _) = mcts2.value_and_policy_one(&state);
+        let (v1, p1) = mcts1.search().value_and_policy_one(&state);
+        let (v2, _) = mcts2.search().value_and_policy_one(&state);
         assert_ne!(v1, v2);
 
         let guard = TempFileGuard::new_bpk("mcts_save_load");
@@ -1362,7 +1390,7 @@ mod tests {
         mcts1.save_vars(&guard);
         mcts2.load_vars(&guard);
 
-        let (v_loaded, p_loaded) = mcts2.value_and_policy_one(&state);
+        let (v_loaded, p_loaded) = mcts2.search().value_and_policy_one(&state);
         assert_eq!(v1, v_loaded);
         assert_eq!(p1, p_loaded);
     }
@@ -1394,8 +1422,8 @@ mod tests {
         let mut loaded = Mcts::<2, 2>::new(device);
         loaded.load_vars(&guard);
 
-        let (v_trained, p_trained) = trained.value_and_policy_one(&state);
-        let (v_loaded, p_loaded) = loaded.value_and_policy_one(&state);
+        let (v_trained, p_trained) = trained.search().value_and_policy_one(&state);
+        let (v_loaded, p_loaded) = loaded.search().value_and_policy_one(&state);
         assert_eq!(v_trained, v_loaded);
         assert_eq!(p_trained, p_loaded);
     }
@@ -1514,16 +1542,17 @@ mod tests {
         let child_state = state.make_move(white_move);
 
         let mcts = Mcts::<1, 3>::new(Device::flex());
-        let (v0, _) = mcts.value_and_policy_one(&state);
-        let (v1, _) = mcts.value_and_policy_one(&child_state);
+        let search = mcts.search();
+        let (v0, _) = search.value_and_policy_one(&state);
+        let (v1, _) = search.value_and_policy_one(&child_state);
 
         let mut visited = FxHashSet::default();
-        let mut root = mcts.create_root_node(&state, &visited);
+        let mut root = search.create_root_node(&state, &visited);
         assert_eq!(root.n(), 1);
         assert_eq!(root.v(), v0);
 
         // Rollout 1 expands root immediately and promotes the single child without double-counting.
-        let q1 = mcts.perform_one_rollout(&mut root, &state, &mut visited);
+        let q1 = search.perform_one_rollout(&mut root, &state, &mut visited);
         assert_eq!(q1, -v1);
         assert_eq!(root.n(), 2);
         assert!((root.v() - (v0 - v1) / 2.0).abs() < 1e-6);
@@ -1537,7 +1566,7 @@ mod tests {
         assert!(matches!(child, MctsNode::Parent(_)));
 
         // Rollout 2 expands the child to the terminal black capture (-1.0 for White -> +1.0 for Black).
-        let q2 = mcts.perform_one_rollout(&mut root, &state, &mut visited);
+        let q2 = search.perform_one_rollout(&mut root, &state, &mut visited);
         assert_eq!(q2, -1.0);
         assert_eq!(root.n(), 3);
         assert!((root.v() - (v0 - v1 - 1.0) / 3.0).abs() < 1e-6);
@@ -1566,10 +1595,11 @@ mod tests {
             player: Player::White,
         };
         let mcts = Mcts::<2, 2>::new(Device::flex());
+        let search = mcts.search();
         let mut visited = FxHashSet::default();
-        let mut root = mcts.create_root_node(&state, &visited);
+        let mut root = search.create_root_node(&state, &visited);
 
-        mcts.perform_one_rollout(&mut root, &state, &mut visited);
+        search.perform_one_rollout(&mut root, &state, &mut visited);
 
         let MctsNode::Parent(parent) = &root else {
             panic!("expected root to remain Parent");
