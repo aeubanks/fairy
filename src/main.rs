@@ -224,7 +224,7 @@ enum Command {
         stats_path: Option<PathBuf>,
         #[arg(long, default_value = "50000")]
         epochs: usize,
-        #[arg(long, default_value = "0.01")]
+        #[arg(long, default_value = "0.001")]
         learning_rate: f64,
         #[arg(long, default_value = "1.0")]
         exploration_factor: f32,

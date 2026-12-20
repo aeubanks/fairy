@@ -7,7 +7,7 @@ use crate::player::Player;
 use crate::timer::Timer;
 use burn::module::Module;
 use burn::nn::loss::{MseLoss, Reduction};
-use burn::optim::{GradientsParams, SgdConfig};
+use burn::optim::{AdamWConfig, GradientsParams, ModuleOptimizer};
 use burn::store::{BurnpackStore, ModuleSnapshot};
 use burn::tensor::activation;
 use burn::tensor::{Device, Tensor, TensorData};
@@ -15,7 +15,7 @@ use derive_enum::EnumFrom;
 use log::info;
 use rand::{thread_rng, Rng};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::Write;
 use std::num::NonZeroU32;
@@ -200,21 +200,66 @@ struct MctsExample<const W: usize, const H: usize> {
     reward: f32,
 }
 
+struct ReplayBuffer<const W: usize, const H: usize> {
+    examples: VecDeque<MctsExample<W, H>>,
+    capacity: usize,
+}
+
+impl<const W: usize, const H: usize> ReplayBuffer<W, H> {
+    fn new(capacity: usize) -> Self {
+        assert!(capacity > 0, "replay buffer capacity must be positive");
+        Self {
+            examples: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.examples.is_empty()
+    }
+
+    fn push(&mut self, examples: impl IntoIterator<Item = MctsExample<W, H>>) {
+        for example in examples {
+            if self.examples.len() == self.capacity {
+                self.examples.pop_front();
+            }
+            self.examples.push_back(example);
+        }
+    }
+
+    fn sample_batch(&self, batch_size: usize, rng: &mut impl Rng) -> Vec<&MctsExample<W, H>> {
+        assert!(
+            !self.examples.is_empty(),
+            "cannot sample from an empty replay buffer"
+        );
+        assert!(batch_size > 0, "batch size must be positive");
+        let count = batch_size.min(self.examples.len());
+        rand::seq::index::sample(rng, self.examples.len(), count)
+            .into_iter()
+            .map(|idx| &self.examples[idx])
+            .collect()
+    }
+}
+
 #[derive(Clone)]
 struct MctsParams {
     exploration_factor: f32,
     learning_rate: f64,
     num_rollouts_per_state: usize,
     num_games_per_epoch: usize,
+    batch_size: usize,
+    training_steps_per_epoch: usize,
 }
 
 impl Default for MctsParams {
     fn default() -> Self {
         Self {
             exploration_factor: 0.1,
-            learning_rate: 0.1,
+            learning_rate: 0.001,
             num_games_per_epoch: 20,
             num_rollouts_per_state: 50,
+            batch_size: 64,
+            training_steps_per_epoch: 64,
         }
     }
 }
@@ -224,9 +269,11 @@ impl MctsParams {
     fn for_testing() -> Self {
         Self {
             exploration_factor: 0.1,
-            learning_rate: 0.1,
+            learning_rate: 0.001,
             num_games_per_epoch: 4,
             num_rollouts_per_state: 10,
+            batch_size: 4,
+            training_steps_per_epoch: 2,
         }
     }
 }
@@ -239,11 +286,15 @@ struct Mcts<const W: usize, const H: usize> {
     learning_rate: f64,
     num_rollouts_per_state: usize,
     num_games_per_epoch: usize,
+    batch_size: usize,
+    training_steps_per_epoch: usize,
     model: PolicyValueNet,
+    optim: ModuleOptimizer,
     device: Device,
 }
 
 const MAX_DEPTH: usize = 200;
+const REPLAY_BUFFER_CAPACITY: usize = 20_000;
 
 impl<const W: usize, const H: usize> Mcts<W, H> {
     #[cfg(test)]
@@ -252,6 +303,11 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
     }
 
     fn with_params(device: Device, params: MctsParams) -> Self {
+        assert!(params.batch_size > 0, "batch size must be positive");
+        assert!(
+            params.training_steps_per_epoch > 0,
+            "training steps per epoch must be positive"
+        );
         let all_possible_moves = all_possible_moves(W as i8, H as i8);
         let mut all_possible_moves_idx = FxHashMap::default();
         for (i, &m) in all_possible_moves.iter().enumerate() {
@@ -260,6 +316,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         let num_moves = all_possible_moves.len();
         let train_device = device.clone().autodiff();
         let model = PolicyValueNet::new(W, H, num_moves, &train_device);
+        let optim = AdamWConfig::new().with_weight_decay(1e-4).init();
 
         Self {
             all_possible_moves,
@@ -268,7 +325,10 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             learning_rate: params.learning_rate,
             num_games_per_epoch: params.num_games_per_epoch,
             num_rollouts_per_state: params.num_rollouts_per_state,
+            batch_size: params.batch_size,
+            training_steps_per_epoch: params.training_steps_per_epoch,
             model,
+            optim,
             device,
         }
     }
@@ -326,7 +386,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
     // (board, vs, ps)
     fn examples_to_training_data(
         &self,
-        examples: &[MctsExample<W, H>],
+        examples: &[&MctsExample<W, H>],
     ) -> (Tensor<4>, Tensor<1>, Tensor<2>) {
         #[cfg(debug_assertions)]
         for e in examples {
@@ -562,16 +622,20 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         examples
     }
 
-    fn train(mut self, starting_state: &BoardState<W, H>) -> (Self, TrainingStats) {
-        let mut examples = Vec::default();
+    fn train(
+        mut self,
+        starting_state: &BoardState<W, H>,
+        replay_buffer: &mut ReplayBuffer<W, H>,
+    ) -> (Self, TrainingStats) {
+        let mut new_examples = Vec::default();
         for g in 0..self.num_games_per_epoch {
             info!("game {g}/{}", self.num_games_per_epoch);
-            examples.append(&mut self.get_examples(starting_state));
+            new_examples.append(&mut self.get_examples(starting_state));
         }
         let mut num_zero_examples = 0;
         let mut num_pos_one_examples = 0;
         let mut num_neg_one_examples = 0;
-        for e in &examples {
+        for e in &new_examples {
             if e.reward == 0.0 {
                 num_zero_examples += 1
             } else if e.reward == 1.0 {
@@ -582,33 +646,45 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                 panic!("reward is not -1/0/1");
             }
         }
-        let (xs, target_vs, target_ps) = self.examples_to_training_data(&examples);
+        replay_buffer.push(new_examples);
+        assert!(
+            !replay_buffer.is_empty(),
+            "replay buffer is empty after self-play"
+        );
 
-        let (ps, vs) = self.model.forward(xs);
-        let vs_loss = MseLoss::new().forward(vs, target_vs, Reduction::Mean);
-        let ps_loss = -(target_ps * activation::log_softmax(ps, 1))
-            .sum_dim(1)
-            .mean();
-        let value_loss = vs_loss.clone().into_scalar::<f32>() as f64;
-        let policy_loss = ps_loss.clone().into_scalar::<f32>() as f64;
+        let mut rng = thread_rng();
+        let mut total_value_loss = 0.0;
+        let mut total_policy_loss = 0.0;
+        for _ in 0..self.training_steps_per_epoch {
+            let batch = replay_buffer.sample_batch(self.batch_size, &mut rng);
+            let (xs, target_vs, target_ps) = self.examples_to_training_data(&batch);
 
-        // weight value loss more
-        // value loss tends to be order of 0.1
-        // policy loss tends to be order of 5
-        let loss = vs_loss.mul_scalar(10.0) + ps_loss;
-        let grads = loss.backward();
-        let grads = GradientsParams::from_grads(grads, &self.model);
-        let mut optim = SgdConfig::new().init();
-        self.model = optim.step(self.learning_rate, self.model, grads);
+            let (ps, vs) = self.model.forward(xs);
+            let vs_loss = MseLoss::new().forward(vs, target_vs, Reduction::Mean);
+            let ps_loss = -(target_ps * activation::log_softmax(ps, 1))
+                .sum_dim(1)
+                .mean();
+            total_value_loss += vs_loss.clone().into_scalar::<f32>() as f64;
+            total_policy_loss += ps_loss.clone().into_scalar::<f32>() as f64;
 
+            // weight value loss more
+            // value loss tends to be order of 0.1
+            // policy loss tends to be order of 5
+            let loss = vs_loss.mul_scalar(10.0) + ps_loss;
+            let grads = loss.backward();
+            let grads = GradientsParams::from_grads(grads, &self.model);
+            self.model = self.optim.step(self.learning_rate, self.model, grads);
+        }
+
+        let steps = self.training_steps_per_epoch as f64;
         (
             self,
             TrainingStats {
                 num_zero_examples,
                 num_pos_one_examples,
                 num_neg_one_examples,
-                value_loss,
-                policy_loss,
+                value_loss: total_value_loss / steps,
+                policy_loss: total_policy_loss / steps,
             },
         )
     }
@@ -644,18 +720,20 @@ pub fn train_ai(
         learning_rate,
         num_games_per_epoch,
         num_rollouts_per_state,
+        ..MctsParams::default()
     };
     let mut mcts = Mcts::with_params(device, params);
     if let Some(load) = &load_vars_path {
         info!("loading weights from {load:?}");
         mcts.load_vars(load);
     }
+    let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
     for epoch in 0..epochs {
         info!("-- begin epoch {epoch}/{epochs}");
 
         let timer = Timer::new();
         let prev = mcts.clone();
-        let (trained, stats) = mcts.train(&state);
+        let (trained, stats) = mcts.train(&state, &mut replay_buffer);
         mcts = trained;
 
         info!("num examples with reward  0.0: {}", stats.num_zero_examples);
@@ -1068,6 +1146,64 @@ mod tests {
     }
 
     #[test]
+    fn test_replay_buffer_fifo_and_sampling() {
+        use rand::rngs::StdRng;
+        use rand::SeedableRng;
+
+        let make_example = |reward: f32| MctsExample::<1, 2> {
+            state: BoardState {
+                board: BoardSquare::default(),
+                player: Player::White,
+            },
+            policy: FxHashMap::default(),
+            reward,
+        };
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut buf = ReplayBuffer::<1, 2>::new(3);
+        assert!(buf.is_empty());
+
+        // Clamps batch size to buffer length when len < batch_size.
+        buf.push([make_example(1.0), make_example(2.0)]);
+        assert_eq!(buf.examples.len(), 2);
+        let batch = buf.sample_batch(10, &mut rng);
+        assert_eq!(batch.len(), 2);
+        let mut rewards: Vec<f32> = batch.iter().map(|e| e.reward).collect();
+        rewards.sort_by(f32::total_cmp);
+        assert_eq!(rewards, vec![1.0, 2.0]);
+
+        // Evicts oldest entries FIFO when exceeding capacity across pushes.
+        buf.push([make_example(3.0), make_example(4.0)]);
+        let stored: Vec<f32> = buf.examples.iter().map(|e| e.reward).collect();
+        assert_eq!(stored, vec![2.0, 3.0, 4.0]);
+
+        // Single-push overflow keeps only the newest `capacity` entries.
+        buf.push([
+            make_example(5.0),
+            make_example(6.0),
+            make_example(7.0),
+            make_example(8.0),
+        ]);
+        let stored: Vec<f32> = buf.examples.iter().map(|e| e.reward).collect();
+        assert_eq!(stored, vec![6.0, 7.0, 8.0]);
+
+        // Samples distinct entries without replacement across draws.
+        let mut seen = HashSet::new();
+        for _ in 0..20 {
+            let batch = buf.sample_batch(2, &mut rng);
+            assert_eq!(batch.len(), 2);
+            let r0 = batch[0].reward.to_bits();
+            let r1 = batch[1].reward.to_bits();
+            assert_ne!(r0, r1);
+            assert!([6.0, 7.0, 8.0].contains(&batch[0].reward));
+            assert!([6.0, 7.0, 8.0].contains(&batch[1].reward));
+            seen.insert(r0);
+            seen.insert(r1);
+        }
+        assert_eq!(seen.len(), 3);
+    }
+
+    #[test]
     fn test_mcts_train_smoke() {
         let board = BoardSquare::<1, 3>::with_pieces(&[
             (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
@@ -1083,16 +1219,37 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(Device::flex(), params);
+        assert!(mcts.optim.to_record().is_empty());
+        let mut replay_buffer = ReplayBuffer::new(16);
+
         let (before_v, _) = mcts.value_and_policy_one(&state);
-        let (trained, stats) = mcts.train(&state);
+        let (trained, stats) = mcts.train(&state, &mut replay_buffer);
         assert_eq!(stats.num_pos_one_examples, 1);
         assert_eq!(stats.num_neg_one_examples, 1);
         assert_eq!(stats.num_zero_examples, 0);
         assert!(stats.value_loss.is_finite());
         assert!(stats.policy_loss.is_finite());
+        assert_eq!(replay_buffer.examples.len(), 2);
+        let record1 = trained.optim.to_record();
+        assert!(!record1.is_empty());
         let (after_v, _) = trained.value_and_policy_one(&state);
         assert!((-1.0..=1.0).contains(&after_v));
         assert_ne!(before_v, after_v);
+
+        let (trained, stats2) = trained.train(&state, &mut replay_buffer);
+        assert_eq!(stats2.num_pos_one_examples, 1);
+        assert_eq!(stats2.num_neg_one_examples, 1);
+        assert_eq!(stats2.num_zero_examples, 0);
+        assert!(stats2.value_loss.is_finite());
+        assert!(stats2.policy_loss.is_finite());
+        assert_eq!(replay_buffer.examples.len(), 4);
+        let record2 = trained.optim.to_record();
+        assert!(!record2.is_empty());
+        assert_eq!(record2.len(), record1.len());
+        assert_ne!(record1.into_bytes().unwrap(), record2.into_bytes().unwrap());
+        let (after_v2, _) = trained.value_and_policy_one(&state);
+        assert!((-1.0..=1.0).contains(&after_v2));
+        assert_ne!(after_v, after_v2);
     }
 
     #[test]
@@ -1191,7 +1348,8 @@ mod tests {
         ];
 
         let mcts = Mcts::<2, 4>::new(Device::flex());
-        let (boards, _, target_ps) = mcts.examples_to_training_data(&examples);
+        let example_refs: Vec<_> = examples.iter().collect();
+        let (boards, _, target_ps) = mcts.examples_to_training_data(&example_refs);
 
         let [batch, planes, height, width] = boards.dims();
         assert_eq!(batch, 2);
