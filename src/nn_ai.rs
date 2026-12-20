@@ -51,6 +51,17 @@ fn all_possible_moves(width: i8, height: i8) -> Vec<Move> {
     v
 }
 
+// Vertical reflection is self-inverse, mapping both canonical-to-actual and actual-to-canonical moves.
+fn flip_move_for_player<const H: usize>(m: Move, player: Player) -> Move {
+    match player {
+        Player::White => m,
+        Player::Black => Move {
+            from: Coord::new(m.from.x, H as i8 - 1 - m.from.y),
+            to: Coord::new(m.to.x, H as i8 - 1 - m.to.y),
+        },
+    }
+}
+
 fn move_probabilities<const W: usize, const H: usize>(
     v: &[f32],
     all_possible_moves: &[Move],
@@ -64,13 +75,7 @@ fn move_probabilities<const W: usize, const H: usize>(
     let mut total_prob = 0.0;
     for (&prob, &m) in v.iter().zip(all_possible_moves.iter()) {
         // all_possible_moves is always indexed as if the current player is White, so flip if current player is Black
-        let actual_move = match state.player {
-            Player::White => m,
-            Player::Black => Move {
-                from: Coord::new(m.from.x, H as i8 - 1 - m.from.y),
-                to: Coord::new(m.to.x, H as i8 - 1 - m.to.y),
-            },
-        };
+        let actual_move = flip_move_for_player::<H>(m, state.player);
         if legal_moves.contains(&actual_move) {
             total_prob += prob;
             ret.insert(actual_move, prob);
@@ -326,8 +331,9 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         let mut ps = vec![0.0f32; num_examples * num_moves];
         for (i, e) in examples.iter().enumerate() {
             let row = &mut ps[i * num_moves..(i + 1) * num_moves];
-            for (m, &p) in &e.policy {
-                row[self.all_possible_moves_idx[m]] = p;
+            for (&m, &p) in &e.policy {
+                let canonical_move = flip_move_for_player::<H>(m, e.state.player);
+                row[self.all_possible_moves_idx[&canonical_move]] = p;
             }
         }
 
@@ -957,5 +963,96 @@ mod tests {
         let (v_loaded, p_loaded) = mcts2.value_and_policy_one(&state);
         assert_eq!(v1, v_loaded);
         assert_eq!(p1, p_loaded);
+    }
+
+    #[test]
+    fn test_examples_to_training_data_flips_black_policy() {
+        let white_board = BoardSquare::<2, 4>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+            (Coord::new(1, 3), Piece::new(Player::Black, Type::King)),
+        ]);
+        let black_board = white_board.make_player_white(Player::Black);
+
+        let white_diag = Move {
+            from: Coord::new(0, 0),
+            to: Coord::new(1, 1),
+        };
+        let white_fwd = Move {
+            from: Coord::new(0, 0),
+            to: Coord::new(0, 1),
+        };
+        let white_side = Move {
+            from: Coord::new(0, 0),
+            to: Coord::new(1, 0),
+        };
+        let black_diag = Move {
+            from: Coord::new(0, 3),
+            to: Coord::new(1, 2),
+        };
+        let black_fwd = Move {
+            from: Coord::new(0, 3),
+            to: Coord::new(0, 2),
+        };
+        let black_side = Move {
+            from: Coord::new(0, 3),
+            to: Coord::new(1, 3),
+        };
+
+        let examples = [
+            MctsExample {
+                state: BoardState {
+                    board: white_board,
+                    player: Player::White,
+                },
+                policy: FxHashMap::from_iter([
+                    (white_diag, 0.5),
+                    (white_fwd, 0.375),
+                    (white_side, 0.125),
+                ]),
+                reward: 1.0,
+            },
+            MctsExample {
+                state: BoardState {
+                    board: black_board,
+                    player: Player::Black,
+                },
+                policy: FxHashMap::from_iter([
+                    (black_diag, 0.5),
+                    (black_fwd, 0.375),
+                    (black_side, 0.125),
+                ]),
+                reward: 1.0,
+            },
+        ];
+
+        let mcts = Mcts::<2, 4>::new(Device::flex());
+        let (boards, _, target_ps) = mcts.examples_to_training_data(&examples);
+
+        let [batch, planes, height, width] = boards.dims();
+        assert_eq!(batch, 2);
+        let boards_data = boards.into_data().try_to_vec::<f32>().unwrap();
+        let (white_board_slice, black_board_slice) = boards_data.split_at(planes * height * width);
+        assert_eq!(white_board_slice, black_board_slice);
+
+        let num_moves = mcts.all_possible_moves.len();
+        let ps_data = target_ps.into_data().try_to_vec::<f32>().unwrap();
+        let (white_p_row, black_p_row) = ps_data.split_at(num_moves);
+        assert_eq!(white_p_row, black_p_row);
+
+        assert_eq!(black_p_row[mcts.all_possible_moves_idx[&white_diag]], 0.5);
+        assert_eq!(black_p_row[mcts.all_possible_moves_idx[&white_fwd]], 0.375);
+        assert_eq!(black_p_row[mcts.all_possible_moves_idx[&white_side]], 0.125);
+        assert_eq!(black_p_row[mcts.all_possible_moves_idx[&black_diag]], 0.0);
+        assert_eq!(black_p_row[mcts.all_possible_moves_idx[&black_fwd]], 0.0);
+        assert_eq!(black_p_row[mcts.all_possible_moves_idx[&black_side]], 0.0);
+
+        assert_eq!(
+            move_probabilities(white_p_row, &mcts.all_possible_moves, &examples[0].state),
+            examples[0].policy
+        );
+        assert_eq!(
+            move_probabilities(black_p_row, &mcts.all_possible_moves, &examples[1].state),
+            examples[1].policy
+        );
     }
 }
