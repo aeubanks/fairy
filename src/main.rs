@@ -12,6 +12,7 @@ use log::info;
 use std::env;
 use std::fs;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 fn play_game(cpu_as_black: bool) -> std::io::Result<()> {
@@ -198,6 +199,22 @@ fn tablebase<const N: usize, const M: usize>(parallel: Option<usize>, num_pieces
     }
 }
 
+fn parse_positive_even_usize(s: &str) -> Result<usize, String> {
+    let n: usize = s.parse().map_err(|e| format!("{e}"))?;
+    if n == 0 || !n.is_multiple_of(2) {
+        return Err(format!("must be positive and even, got {n}"));
+    }
+    Ok(n)
+}
+
+fn parse_non_negative_finite_f32(s: &str) -> Result<f32, String> {
+    let x: f32 = s.parse().map_err(|e| format!("{e}"))?;
+    if !x.is_finite() || x < 0.0 {
+        return Err(format!("must be finite and >= 0.0, got {x}"));
+    }
+    Ok(x)
+}
+
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
@@ -232,6 +249,20 @@ enum Command {
         num_games_per_epoch: usize,
         #[arg(long, default_value = "100")]
         num_rollouts_per_state: usize,
+    },
+    NnMatch {
+        model_a: PathBuf,
+        model_b: PathBuf,
+        #[arg(long, default_value = "40", value_parser = parse_positive_even_usize)]
+        num_games: usize,
+        #[arg(long, default_value = "100")]
+        num_rollouts_per_state: NonZeroUsize,
+        #[arg(long, default_value = "1.0", value_parser = parse_non_negative_finite_f32)]
+        exploration_factor: f32,
+        #[arg(long, default_value = "4")]
+        opening_plies: usize,
+        #[arg(long)]
+        seed: Option<u64>,
     },
     Play {
         #[arg(long = "cpu", short)]
@@ -271,8 +302,102 @@ fn main() -> std::io::Result<()> {
             num_games_per_epoch,
             num_rollouts_per_state,
         ),
+        NnMatch {
+            model_a,
+            model_b,
+            num_games,
+            num_rollouts_per_state,
+            exploration_factor,
+            opening_plies,
+            seed,
+        } => nn_ai::play_match(
+            model_a,
+            model_b,
+            num_games,
+            num_rollouts_per_state.get(),
+            exploration_factor,
+            opening_plies,
+            seed,
+        ),
         Play { cpu_as_black } => play_game(cpu_as_black)?,
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_nn_match_cli_parsing() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["fairy", "nn-match", "a.bpk", "b.bpk"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+
+        let Command::NnMatch {
+            model_a,
+            model_b,
+            num_games,
+            num_rollouts_per_state,
+            exploration_factor,
+            opening_plies,
+            seed,
+        } = parse(&[]).unwrap().command
+        else {
+            panic!("expected NnMatch command");
+        };
+        assert_eq!(model_a, PathBuf::from("a.bpk"));
+        assert_eq!(model_b, PathBuf::from("b.bpk"));
+        assert_eq!(num_games, 40);
+        assert_eq!(num_rollouts_per_state.get(), 100);
+        assert_eq!(exploration_factor, 1.0);
+        assert_eq!(opening_plies, 4);
+        assert_eq!(seed, None);
+
+        let Command::NnMatch {
+            num_games,
+            num_rollouts_per_state,
+            exploration_factor,
+            opening_plies,
+            seed,
+            ..
+        } = parse(&[
+            "--num-games",
+            "10",
+            "--num-rollouts-per-state",
+            "25",
+            "--exploration-factor",
+            "0.0",
+            "--opening-plies",
+            "0",
+            "--seed",
+            "99",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected NnMatch command");
+        };
+        assert_eq!(num_games, 10);
+        assert_eq!(num_rollouts_per_state.get(), 25);
+        assert_eq!(exploration_factor, 0.0);
+        assert_eq!(opening_plies, 0);
+        assert_eq!(seed, Some(99));
+
+        for invalid in [
+            &["--num-games", "0"][..],
+            &["--num-games", "3"],
+            &["--num-rollouts-per-state", "0"],
+            &["--exploration-factor=-0.1"],
+            &["--exploration-factor=NaN"],
+            &["--exploration-factor=inf"],
+        ] {
+            assert!(parse(invalid).is_err(), "expected failure for {invalid:?}");
+        }
+    }
 }

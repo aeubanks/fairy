@@ -14,7 +14,8 @@ use burn::tensor::{Device, Tensor, TensorData};
 use derive_enum::EnumFrom;
 use log::info;
 use rand::distributions::Open01;
-use rand::{thread_rng, Rng};
+use rand::rngs::StdRng;
+use rand::{thread_rng, Rng, SeedableRng};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
@@ -439,6 +440,20 @@ fn save_model(model: &PolicyValueNet, p: impl AsRef<Path>) {
     model.save_into(&mut store).unwrap();
 }
 
+fn load_model<const W: usize, const H: usize>(
+    p: impl AsRef<Path>,
+    num_moves: usize,
+    device: &Device,
+) -> PolicyValueNet {
+    let path = p.as_ref();
+    let mut model = PolicyValueNet::new(W, H, num_moves, device);
+    let mut store = BurnpackStore::from_file(path);
+    model
+        .load_from(&mut store)
+        .unwrap_or_else(|err| panic!("failed to load model from {}: {err}", path.display()));
+    model
+}
+
 impl<const W: usize, const H: usize> Mcts<W, H> {
     #[cfg(test)]
     fn new(device: Device) -> Self {
@@ -652,37 +667,36 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         }
     }
 
+    fn select_best_move(
+        &self,
+        state: &BoardState<W, H>,
+        visited: &mut FxHashSet<BoardState<W, H>>,
+    ) -> Move {
+        let mut node = self.create_node(state, visited);
+        for _ in 0..self.num_rollouts_per_state {
+            self.perform_one_rollout(&mut node, state, visited);
+        }
+        match node {
+            MctsNode::Parent(parent) => parent.best_move(),
+            MctsNode::Leaf { .. } => unreachable!("non-terminal root must be Parent"),
+        }
+    }
+
     fn play_vs_random(
         &self,
         starting_state: &BoardState<W, H>,
         model_player: Player,
         rng: &mut impl Rng,
     ) -> GameOutcome {
-        let mut state = starting_state.clone();
-        let mut visited = FxHashSet::default();
-        loop {
-            if let Some(result) = state.game_result(&visited) {
-                return result.outcome(state.player);
-            }
-            let m = if state.player == model_player {
-                let mut node = self.create_node(&state, &visited);
-                for _ in 0..self.num_rollouts_per_state {
-                    self.perform_one_rollout(&mut node, &state, &mut visited);
-                }
-                match node {
-                    MctsNode::Parent(parent) => parent.best_move(),
-                    MctsNode::Leaf { .. } => {
-                        unreachable!("non-terminal root must be Parent")
-                    }
-                }
+        play_game(starting_state, |state, visited| {
+            if state.player == model_player {
+                self.select_best_move(state, visited)
             } else {
                 let legal_moves = moves::all_legal_moves(&state.board, state.player);
                 legal_moves[rng.gen_range(0..legal_moves.len())]
-            };
-            let next_state = state.make_move(m);
-            assert!(visited.insert(state));
-            state = next_state;
-        }
+            }
+        })
+        .0
     }
 
     fn eval_vs_random(&self, starting_state: &BoardState<W, H>, num_games: usize) -> EvalStats {
@@ -704,14 +718,94 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         });
         let mut stats = EvalStats::default();
         for (model_player, outcome) in results {
-            match outcome {
-                GameOutcome::Win(winner) if winner == model_player => stats.wins += 1,
-                GameOutcome::Win(_) => stats.losses += 1,
-                GameOutcome::Draw => stats.draws += 1,
-            }
+            stats.record(outcome, model_player);
         }
         stats
     }
+}
+
+fn play_game<const W: usize, const H: usize>(
+    starting_state: &BoardState<W, H>,
+    mut choose_move: impl FnMut(&BoardState<W, H>, &mut FxHashSet<BoardState<W, H>>) -> Move,
+) -> (GameOutcome, usize) {
+    let mut state = starting_state.clone();
+    let mut visited = FxHashSet::default();
+    loop {
+        if let Some(result) = state.game_result(&visited) {
+            return (result.outcome(state.player), visited.len());
+        }
+        let m = choose_move(&state, &mut visited);
+        let next_state = state.make_move(m);
+        assert!(visited.insert(state));
+        state = next_state;
+    }
+}
+
+fn play_match_game<const W: usize, const H: usize>(
+    white: &MctsSearch<'_, W, H>,
+    black: &MctsSearch<'_, W, H>,
+    starting_state: &BoardState<W, H>,
+) -> (GameOutcome, usize) {
+    play_game(starting_state, |state, visited| match state.player {
+        Player::White => white.select_best_move(state, visited),
+        Player::Black => black.select_best_move(state, visited),
+    })
+}
+
+fn generate_openings<const W: usize, const H: usize>(
+    starting_state: &BoardState<W, H>,
+    num_openings: usize,
+    opening_plies: usize,
+    rng: &mut impl Rng,
+) -> Vec<BoardState<W, H>> {
+    assert!(num_openings > 0, "num_openings must be positive");
+    assert!(
+        starting_state.game_result(&FxHashSet::default()).is_none(),
+        "starting_state must be non-terminal"
+    );
+    let mut openings = Vec::with_capacity(num_openings);
+    for _ in 0..num_openings {
+        let mut state = starting_state.clone();
+        let mut visited = FxHashSet::default();
+        for _ in 0..opening_plies {
+            assert!(visited.insert(state.clone()));
+            let mut candidates: Vec<_> = moves::all_legal_moves(&state.board, state.player)
+                .into_iter()
+                .map(|m| state.make_move(m))
+                .filter(|next| next.game_result(&visited).is_none())
+                .collect();
+            if candidates.is_empty() {
+                break;
+            }
+            let idx = rng.gen_range(0..candidates.len());
+            state = candidates.swap_remove(idx);
+        }
+        openings.push(state);
+    }
+    openings
+}
+
+fn eval_match<const W: usize, const H: usize>(
+    model_a: &MctsSearch<'_, W, H>,
+    model_b: &MctsSearch<'_, W, H>,
+    openings: &[BoardState<W, H>],
+) -> MatchStats {
+    assert!(!openings.is_empty(), "openings must not be empty");
+    let results = run_parallel_games(openings.len() * 2, |g| {
+        let opening = &openings[g / 2];
+        let (model_a_player, white, black) = if g.is_multiple_of(2) {
+            (Player::White, model_a, model_b)
+        } else {
+            (Player::Black, model_b, model_a)
+        };
+        let (outcome, plies) = play_match_game(white, black, opening);
+        (model_a_player, outcome, plies)
+    });
+    let mut stats = MatchStats::default();
+    for (model_a_player, outcome, plies) in results {
+        stats.record(outcome, model_a_player, plies);
+    }
+    stats
 }
 
 fn run_parallel_games<T: Send>(num_games: usize, run_game: impl Fn(usize) -> T + Sync) -> Vec<T> {
@@ -745,11 +839,78 @@ fn run_parallel_games<T: Send>(num_games: usize, run_game: impl Fn(usize) -> T +
     })
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 struct EvalStats {
     wins: usize,
     draws: usize,
     losses: usize,
+}
+
+impl EvalStats {
+    fn record(&mut self, outcome: GameOutcome, player: Player) {
+        match outcome {
+            GameOutcome::Win(winner) if winner == player => self.wins += 1,
+            GameOutcome::Win(_) => self.losses += 1,
+            GameOutcome::Draw => self.draws += 1,
+        }
+    }
+
+    fn games(&self) -> usize {
+        self.wins + self.draws + self.losses
+    }
+
+    fn score(&self) -> f64 {
+        let games = self.games();
+        assert!(games > 0, "cannot compute score with zero games");
+        (self.wins as f64 + 0.5 * self.draws as f64) / games as f64
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct MatchStats {
+    as_white: EvalStats,
+    as_black: EvalStats,
+    total_plies: usize,
+}
+
+impl MatchStats {
+    fn record(&mut self, outcome: GameOutcome, player: Player, plies: usize) {
+        match player {
+            Player::White => self.as_white.record(outcome, Player::White),
+            Player::Black => self.as_black.record(outcome, Player::Black),
+        }
+        self.total_plies += plies;
+    }
+
+    fn overall(&self) -> EvalStats {
+        EvalStats {
+            wins: self.as_white.wins + self.as_black.wins,
+            draws: self.as_white.draws + self.as_black.draws,
+            losses: self.as_white.losses + self.as_black.losses,
+        }
+    }
+
+    fn games(&self) -> usize {
+        self.overall().games()
+    }
+
+    fn score(&self) -> f64 {
+        self.overall().score()
+    }
+
+    fn avg_game_length(&self) -> f64 {
+        let games = self.games();
+        assert!(games > 0, "cannot compute avg_game_length with zero games");
+        self.total_plies as f64 / games as f64
+    }
+}
+
+fn elo_diff(score: f64) -> Option<f64> {
+    if !score.is_finite() || score <= 0.0 || score >= 1.0 {
+        return None;
+    }
+    let elo = 400.0 * (score / (1.0 - score)).log10();
+    Some(if elo == 0.0 { 0.0 } else { elo })
 }
 
 #[cfg_attr(test, derive(Clone))]
@@ -1274,10 +1435,13 @@ pub fn train_ai(
 
             if epoch.is_multiple_of(EVAL_INTERVAL_EPOCHS) {
                 let eval = search.eval_vs_random(&state, EVAL_GAMES);
-                let score = (eval.wins as f64 + 0.5 * eval.draws as f64) / EVAL_GAMES as f64;
                 info!(
-                    "eval vs random ({EVAL_GAMES} games): W={} D={} L={} score={:.3}",
-                    eval.wins, eval.draws, eval.losses, score
+                    "eval vs random ({} games): W={} D={} L={} score={:.3}",
+                    eval.games(),
+                    eval.wins,
+                    eval.draws,
+                    eval.losses,
+                    eval.score()
                 );
                 epoch_timer = Timer::new();
             }
@@ -1341,12 +1505,114 @@ pub fn train_ai(
     }
 }
 
+pub fn play_match(
+    model_a_path: PathBuf,
+    model_b_path: PathBuf,
+    num_games: usize,
+    num_rollouts_per_state: usize,
+    exploration_factor: f32,
+    opening_plies: usize,
+    seed: Option<u64>,
+) {
+    assert!(
+        num_games > 0 && num_games.is_multiple_of(2),
+        "num_games must be positive and even: {num_games}"
+    );
+    assert!(
+        num_rollouts_per_state > 0,
+        "num_rollouts_per_state must be positive"
+    );
+    assert!(
+        exploration_factor.is_finite() && exploration_factor >= 0.0,
+        "exploration_factor must be finite and >= 0.0: {exploration_factor}"
+    );
+
+    let seed = seed.unwrap_or_else(|| thread_rng().gen());
+    info!(
+        "match seed={seed}, games={num_games}, rollouts={num_rollouts_per_state}, exploration={exploration_factor}, opening_plies={opening_plies}"
+    );
+
+    let starting_state = BoardState {
+        board: presets::los_alamos(),
+        player: Player::White,
+    };
+    let all_possible_moves_idx =
+        all_possible_moves_idx(starting_state.board.width(), starting_state.board.height());
+    let num_moves = all_possible_moves_idx.len();
+    let device = Device::flex();
+
+    info!("loading model A from {:?}", model_a_path);
+    let model_a = Arc::new(load_model::<6, 6>(&model_a_path, num_moves, &device));
+    info!("loading model B from {:?}", model_b_path);
+    let model_b = Arc::new(load_model::<6, 6>(&model_b_path, num_moves, &device));
+
+    let search_a = MctsSearch {
+        all_possible_moves_idx: &all_possible_moves_idx,
+        exploration_factor,
+        num_rollouts_per_state,
+        model: model_a,
+        device: &device,
+    };
+    let search_b = MctsSearch {
+        all_possible_moves_idx: &all_possible_moves_idx,
+        exploration_factor,
+        num_rollouts_per_state,
+        model: model_b,
+        device: &device,
+    };
+
+    let mut rng = StdRng::seed_from_u64(seed);
+    let openings = generate_openings(&starting_state, num_games / 2, opening_plies, &mut rng);
+
+    let timer = Timer::new();
+    let stats = eval_match(&search_a, &search_b, &openings);
+    let elapsed = timer.elapsed();
+
+    let overall = stats.overall();
+    let score = stats.score();
+    let elo_str = match elo_diff(score) {
+        Some(elo) => format!("{elo:+.1}"),
+        None if score >= 1.0 => "+inf".to_string(),
+        None => "-inf".to_string(),
+    };
+    println!("Model A: {}", model_a_path.display());
+    println!("Model B: {}", model_b_path.display());
+    println!(
+        "Result (A vs B, {} games): W={} D={} L={} score={:.3} elo={}",
+        stats.games(),
+        overall.wins,
+        overall.draws,
+        overall.losses,
+        score,
+        elo_str,
+    );
+    println!(
+        "  as White ({} games): W={} D={} L={} score={:.3}",
+        stats.as_white.games(),
+        stats.as_white.wins,
+        stats.as_white.draws,
+        stats.as_white.losses,
+        stats.as_white.score(),
+    );
+    println!(
+        "  as Black ({} games): W={} D={} L={} score={:.3}",
+        stats.as_black.games(),
+        stats.as_black.wins,
+        stats.as_black.draws,
+        stats.as_black.losses,
+        stats.as_black.score(),
+    );
+    println!(
+        "Avg game length: {:.1} plies | Elapsed: {:?}",
+        stats.avg_game_length(),
+        elapsed,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use crate::board::presets;
     use crate::piece::Piece;
-    use rand::rngs::StdRng;
-    use rand::SeedableRng;
 
     use super::*;
 
@@ -2729,5 +2995,222 @@ mod tests {
         let stats = choice_mcts.search().eval_vs_random(&choice_state, 4);
         assert_eq!(stats.wins + stats.draws + stats.losses, 4);
         assert!(stats.wins >= 2);
+    }
+
+    #[test]
+    fn test_generate_openings() {
+        let los_alamos = BoardState {
+            board: presets::los_alamos(),
+            player: Player::White,
+        };
+
+        // Deterministic for a fixed seed, non-terminal, even-ply side-to-move, and diverse.
+        let run1 = generate_openings(&los_alamos, 8, 4, &mut StdRng::seed_from_u64(42));
+        let run2 = generate_openings(&los_alamos, 8, 4, &mut StdRng::seed_from_u64(42));
+        assert_eq!(run1, run2);
+        assert_eq!(run1.len(), 8);
+        let empty_visited = FxHashSet::default();
+        for opening in &run1 {
+            assert_eq!(opening.game_result(&empty_visited), None);
+            assert_eq!(opening.player, Player::White);
+        }
+        assert!(run1.iter().collect::<HashSet<_>>().len() > 1);
+
+        // opening_plies = 0 returns the starting position unchanged.
+        let zero_ply = generate_openings(&los_alamos, 4, 0, &mut StdRng::seed_from_u64(7));
+        assert_eq!(zero_ply, vec![los_alamos; 4]);
+
+        // Early stop at ply 0 when every legal continuation is terminal (1x2 immediate capture).
+        let immediate_capture = BoardState {
+            board: BoardSquare::<1, 2>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 1), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let stopped_at_0 =
+            generate_openings(&immediate_capture, 3, 4, &mut StdRng::seed_from_u64(9));
+        assert_eq!(stopped_at_0, vec![immediate_capture; 3]);
+
+        // Early stop after 1 ply when ply 2 would be a forced king capture (1x3).
+        let one_ply_then_capture = BoardState {
+            board: BoardSquare::<1, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let expected_ply1 = one_ply_then_capture.make_move(Move {
+            from: Coord::new(0, 0),
+            to: Coord::new(0, 1),
+        });
+        let stopped_at_1 =
+            generate_openings(&one_ply_then_capture, 3, 4, &mut StdRng::seed_from_u64(9));
+        assert_eq!(stopped_at_1, vec![expected_ply1; 3]);
+        assert_eq!(stopped_at_1[0].game_result(&FxHashSet::default()), None);
+    }
+
+    #[test]
+    fn test_eval_match_forced_outcomes() {
+        fn check<const W: usize, const H: usize>(
+            state: BoardState<W, H>,
+            num_openings: usize,
+            (ww, wd, wl): (usize, usize, usize),
+            (bw, bd, bl): (usize, usize, usize),
+            plies_per_game: usize,
+        ) {
+            let params = MctsParams {
+                num_rollouts_per_state: 4,
+                ..MctsParams::for_testing()
+            };
+            let mcts_a = Mcts::with_params(Device::flex(), params.clone());
+            let mcts_b = Mcts::with_params(Device::flex(), params);
+            let openings = vec![state; num_openings];
+            let stats = eval_match(&mcts_a.search(), &mcts_b.search(), &openings);
+            assert_eq!(
+                stats,
+                MatchStats {
+                    as_white: EvalStats {
+                        wins: ww,
+                        draws: wd,
+                        losses: wl,
+                    },
+                    as_black: EvalStats {
+                        wins: bw,
+                        draws: bd,
+                        losses: bl,
+                    },
+                    total_plies: num_openings * 2 * plies_per_game,
+                }
+            );
+            assert_eq!(stats.score(), 0.5);
+            assert_eq!(stats.avg_game_length(), plies_per_game as f64);
+        }
+
+        let white_win = BoardState {
+            board: BoardSquare::<1, 2>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 1), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        check(white_win, 3, (3, 0, 0), (0, 0, 3), 1);
+
+        let black_win = BoardState {
+            board: BoardSquare::<1, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        check(black_win, 2, (0, 0, 2), (2, 0, 0), 2);
+
+        check(forced_cycle_state(), 2, (0, 2, 0), (0, 2, 0), 4);
+    }
+
+    #[test]
+    fn test_match_stats_and_elo_diff() {
+        assert_eq!(elo_diff(0.0), None);
+        assert_eq!(elo_diff(1.0), None);
+        assert_eq!(elo_diff(-0.1), None);
+        assert_eq!(elo_diff(1.1), None);
+        assert_eq!(elo_diff(f64::NAN), None);
+
+        let even = elo_diff(0.5).unwrap();
+        assert_eq!(even.to_bits(), 0.0_f64.to_bits());
+
+        assert!((elo_diff(10.0 / 11.0).unwrap() - 400.0).abs() < 1e-9);
+        for s in [0.1, 0.25, 0.6, 0.75, 0.9] {
+            let e = elo_diff(s).unwrap();
+            let neg_e = elo_diff(1.0 - s).unwrap();
+            assert!((e + neg_e).abs() < 1e-9, "s={s} e={e} neg_e={neg_e}");
+        }
+
+        let mut stats = MatchStats::default();
+        stats.record(GameOutcome::Win(Player::White), Player::White, 10);
+        stats.record(GameOutcome::Draw, Player::White, 20);
+        stats.record(GameOutcome::Win(Player::Black), Player::Black, 14);
+        stats.record(GameOutcome::Win(Player::White), Player::Black, 16);
+
+        assert_eq!(
+            stats.as_white,
+            EvalStats {
+                wins: 1,
+                draws: 1,
+                losses: 0,
+            }
+        );
+        assert_eq!(
+            stats.as_black,
+            EvalStats {
+                wins: 1,
+                draws: 0,
+                losses: 1,
+            }
+        );
+        assert_eq!(
+            stats.overall(),
+            EvalStats {
+                wins: 2,
+                draws: 1,
+                losses: 1,
+            }
+        );
+        assert_eq!(stats.games(), 4);
+        assert_eq!(stats.score(), 0.625);
+        assert_eq!(stats.avg_game_length(), 15.0);
+    }
+
+    #[test]
+    fn test_load_model_and_eval_match_round_trip() {
+        let state = BoardState {
+            board: BoardSquare::<3, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let device = Device::flex();
+        let mcts_a = Mcts::<3, 3>::new(device.clone());
+        let mcts_b = Mcts::<3, 3>::new(device.clone());
+        let (va, pa) = mcts_a.search().value_and_policy(&state);
+        let (vb, pb) = mcts_b.search().value_and_policy(&state);
+        assert_ne!(va, vb);
+
+        let guard_a = TempFileGuard::new_bpk("match_model_a");
+        let guard_b = TempFileGuard::new_bpk("match_model_b");
+        mcts_a.save_vars(&guard_a);
+        mcts_b.save_vars(&guard_b);
+
+        let moves_idx = all_possible_moves_idx(3, 3);
+        let num_moves = moves_idx.len();
+        let loaded_a = Arc::new(load_model::<3, 3>(&guard_a, num_moves, &device));
+        let loaded_b = Arc::new(load_model::<3, 3>(&guard_b, num_moves, &device));
+
+        let search_a = MctsSearch::<3, 3> {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+            model: loaded_a,
+            device: &device,
+        };
+        let search_b = MctsSearch::<3, 3> {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+            model: loaded_b,
+            device: &device,
+        };
+
+        assert_eq!(search_a.value_and_policy(&state), (va, pa));
+        assert_eq!(search_b.value_and_policy(&state), (vb, pb));
+
+        let openings = generate_openings(&state, 2, 2, &mut StdRng::seed_from_u64(5));
+        let stats = eval_match(&search_a, &search_b, &openings);
+        assert_eq!(stats.games(), 4);
+        assert_eq!(stats.as_white.games(), 2);
+        assert_eq!(stats.as_black.games(), 2);
+        assert!(stats.total_plies >= 4);
+        assert!((0.0..=1.0).contains(&stats.score()));
     }
 }
