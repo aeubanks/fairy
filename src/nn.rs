@@ -14,10 +14,10 @@ const NUM_PLANES: usize = NUM_PLAYERS * NUM_PIECE_TYPES;
 const BODY_NUM_FILTERS: usize = 32;
 const BODY_NUM_RES_BLOCKS: usize = 3;
 
-const VALUE_HEAD_NUM_FILTERS: usize = 1;
+const VALUE_HEAD_NUM_FILTERS: usize = 4;
 const VALUE_HEAD_HIDDEN_LAYER_SIZE: usize = 64;
 
-const POLICY_HEAD_NUM_FILTERS: usize = 2;
+const POLICY_HEAD_NUM_FILTERS: usize = 8;
 
 fn piece_type_to_index(ty: Type) -> usize {
     use Type::*;
