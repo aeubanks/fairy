@@ -903,7 +903,7 @@ pub fn train_ai(
         file
     });
     let mut state = BoardState {
-        board: presets::mini(),
+        board: presets::los_alamos(),
         player: Player::White,
     };
 
