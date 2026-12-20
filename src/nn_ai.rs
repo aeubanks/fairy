@@ -433,6 +433,8 @@ const REPLAY_BUFFER_CAPACITY: usize = 20_000;
 const DIRICHLET_ALPHA: f64 = 0.3;
 const DIRICHLET_NOISE_WEIGHT: f32 = 0.25;
 const TEMPERATURE_DROP_PLY: usize = 12;
+const EVAL_INTERVAL_EPOCHS: usize = 10;
+const EVAL_GAMES: usize = 20;
 
 impl<const W: usize, const H: usize> Mcts<W, H> {
     #[cfg(test)]
@@ -704,6 +706,105 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
             }
         }
     }
+
+    fn play_vs_random(
+        &self,
+        starting_state: &BoardState<W, H>,
+        model_player: Player,
+        rng: &mut impl Rng,
+    ) -> GameOutcome {
+        let mut state = starting_state.clone();
+        let mut visited = FxHashSet::default();
+        loop {
+            if let Some(result) = state.game_result(&visited) {
+                return result.outcome(state.player);
+            }
+            let m = if state.player == model_player {
+                let mut node = self.create_root_node(&state, &visited);
+                for _ in 0..self.num_rollouts_per_state {
+                    self.perform_one_rollout(&mut node, &state, &mut visited);
+                }
+                match node {
+                    MctsNode::Parent(parent) => parent.best_move(),
+                    MctsNode::Leaf { .. } | MctsNode::Evaluated { .. } => {
+                        unreachable!("non-terminal root must be Parent")
+                    }
+                }
+            } else {
+                let legal_moves = moves::all_legal_moves(&state.board, state.player);
+                legal_moves[rng.gen_range(0..legal_moves.len())]
+            };
+            let next_state = state.make_move(m);
+            assert!(visited.insert(state));
+            state = next_state;
+        }
+    }
+
+    fn eval_vs_random(&self, starting_state: &BoardState<W, H>, num_games: usize) -> EvalStats {
+        assert!(
+            num_games > 0 && num_games.is_multiple_of(2),
+            "eval num_games must be positive and even: {num_games}"
+        );
+        let results = run_parallel_games(num_games, |g| {
+            let model_player = if g.is_multiple_of(2) {
+                Player::White
+            } else {
+                Player::Black
+            };
+            let mut rng = thread_rng();
+            (
+                model_player,
+                self.play_vs_random(starting_state, model_player, &mut rng),
+            )
+        });
+        let mut stats = EvalStats::default();
+        for (model_player, outcome) in results {
+            match outcome {
+                GameOutcome::Win(winner) if winner == model_player => stats.wins += 1,
+                GameOutcome::Win(_) => stats.losses += 1,
+                GameOutcome::Draw => stats.draws += 1,
+            }
+        }
+        stats
+    }
+}
+
+fn run_parallel_games<T: Send>(num_games: usize, run_game: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    assert!(num_games > 0, "num_games must be positive");
+    let num_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(num_games);
+    let next_game = AtomicUsize::new(0);
+    let run_worker = || {
+        let mut games = Vec::new();
+        loop {
+            let g = next_game.fetch_add(1, Ordering::Relaxed);
+            if g >= num_games {
+                break;
+            }
+            games.push(run_game(g));
+        }
+        games
+    };
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (1..num_threads).map(|_| s.spawn(run_worker)).collect();
+        let mut all_games = run_worker();
+        for handle in handles {
+            match handle.join() {
+                Ok(games) => all_games.extend(games),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        all_games
+    })
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EvalStats {
+    wins: usize,
+    draws: usize,
+    losses: usize,
 }
 
 struct TrainingStats {
@@ -781,35 +882,11 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         replay_buffer: &mut ReplayBuffer<W, H>,
     ) -> (Self, TrainingStats) {
         let num_games = self.num_games_per_epoch;
-        let num_threads = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .min(num_games);
         let games = {
             let search = self.search();
-            let next_game = AtomicUsize::new(0);
-            let run_worker = || {
-                let mut games = Vec::new();
-                loop {
-                    let g = next_game.fetch_add(1, Ordering::Relaxed);
-                    if g >= num_games {
-                        break;
-                    }
-                    info!("game {g}/{num_games}");
-                    games.push(search.get_examples(starting_state));
-                }
-                games
-            };
-            std::thread::scope(|s| {
-                let handles: Vec<_> = (1..num_threads).map(|_| s.spawn(run_worker)).collect();
-                let mut all_games = run_worker();
-                for handle in handles {
-                    match handle.join() {
-                        Ok(games) => all_games.extend(games),
-                        Err(payload) => std::panic::resume_unwind(payload),
-                    }
-                }
-                all_games
+            run_parallel_games(num_games, |g| {
+                info!("game {g}/{num_games}");
+                search.get_examples(starting_state)
             })
         };
         let mut white_wins = 0;
@@ -941,6 +1018,15 @@ pub fn train_ai(
         }
         let elapsed = timer.elapsed();
         info!("epoch {epoch} took {elapsed:?}");
+
+        if epoch.is_multiple_of(EVAL_INTERVAL_EPOCHS) {
+            let eval = mcts.search().eval_vs_random(&state, EVAL_GAMES);
+            let score = (eval.wins as f64 + 0.5 * eval.draws as f64) / EVAL_GAMES as f64;
+            info!(
+                "eval vs random ({EVAL_GAMES} games): W={} D={} L={} score={:.3}",
+                eval.wins, eval.draws, eval.losses, score
+            );
+        }
     }
 
     println!("---------------------------");
@@ -1972,5 +2058,110 @@ mod tests {
             ));
         }
         assert_eq!(early_seen, HashSet::from([m_a, m_b]));
+    }
+
+    #[test]
+    fn test_play_vs_random_forced_outcomes() {
+        let mut rng = StdRng::seed_from_u64(101);
+        let params = MctsParams {
+            num_rollouts_per_state: 4,
+            ..MctsParams::for_testing()
+        };
+
+        let white_win = BoardState {
+            board: BoardSquare::<1, 2>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 1), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let white_mcts = Mcts::with_params(Device::flex(), params.clone());
+        let white_search = white_mcts.search();
+        for model_player in [Player::White, Player::Black] {
+            assert_eq!(
+                white_search.play_vs_random(&white_win, model_player, &mut rng),
+                GameOutcome::Win(Player::White)
+            );
+        }
+
+        let black_win = BoardState {
+            board: BoardSquare::<1, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let black_mcts = Mcts::with_params(Device::flex(), params.clone());
+        let black_search = black_mcts.search();
+        for model_player in [Player::White, Player::Black] {
+            assert_eq!(
+                black_search.play_vs_random(&black_win, model_player, &mut rng),
+                GameOutcome::Win(Player::Black)
+            );
+        }
+
+        let draw_state = forced_cycle_state();
+        let draw_mcts = Mcts::with_params(Device::flex(), params);
+        let draw_search = draw_mcts.search();
+        for model_player in [Player::White, Player::Black] {
+            assert_eq!(
+                draw_search.play_vs_random(&draw_state, model_player, &mut rng),
+                GameOutcome::Draw
+            );
+        }
+    }
+
+    #[test]
+    fn test_eval_vs_random() {
+        let params = MctsParams {
+            num_rollouts_per_state: 4,
+            ..MctsParams::for_testing()
+        };
+
+        // White always wins on 1x2, so a balanced White/Black split yields equal wins and losses.
+        let white_win = BoardState {
+            board: BoardSquare::<1, 2>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 1), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let white_mcts = Mcts::with_params(Device::flex(), params.clone());
+        assert_eq!(
+            white_mcts.search().eval_vs_random(&white_win, 6),
+            EvalStats {
+                wins: 3,
+                draws: 0,
+                losses: 3,
+            }
+        );
+
+        let draw_mcts = Mcts::with_params(Device::flex(), params);
+        assert_eq!(
+            draw_mcts.search().eval_vs_random(&forced_cycle_state(), 4),
+            EvalStats {
+                wins: 0,
+                draws: 4,
+                losses: 0,
+            }
+        );
+
+        let choice_state = BoardState {
+            board: BoardSquare::<2, 2>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(1, 1), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let choice_mcts = Mcts::with_params(
+            Device::flex(),
+            MctsParams {
+                num_rollouts_per_state: 20,
+                ..MctsParams::for_testing()
+            },
+        );
+        let stats = choice_mcts.search().eval_vs_random(&choice_state, 4);
+        assert_eq!(stats.wins + stats.draws + stats.losses, 4);
+        assert!(stats.wins >= 2);
     }
 }
