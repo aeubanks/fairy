@@ -454,7 +454,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
 
     fn save_vars(&self, p: impl AsRef<Path>) {
         let mut store = BurnpackStore::from_file(p.as_ref()).overwrite(true);
-        self.model.save_into(&mut store).unwrap();
+        self.model.valid().save_into(&mut store).unwrap();
     }
 
     fn load_vars(&mut self, p: impl AsRef<Path>) {
@@ -1356,15 +1356,32 @@ mod tests {
         assert_ne!(after_v, after_v2);
     }
 
+    struct TempFileGuard(PathBuf);
+
+    impl TempFileGuard {
+        fn new_bpk(prefix: &str) -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "fairy_{prefix}_{}_{}.bpk",
+                std::process::id(),
+                thread_rng().gen::<u64>()
+            )))
+        }
+    }
+
+    impl AsRef<Path> for TempFileGuard {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn test_mcts_save_load_vars() {
-        struct TempFileGuard(PathBuf);
-        impl Drop for TempFileGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-
         let state = BoardState {
             board: presets::mini(),
             player: Player::White,
@@ -1377,18 +1394,47 @@ mod tests {
         let (v2, _) = mcts2.value_and_policy_one(&state);
         assert_ne!(v1, v2);
 
-        let guard = TempFileGuard(std::env::temp_dir().join(format!(
-            "fairy_mcts_save_load_{}_{}.bpk",
-            std::process::id(),
-            thread_rng().gen::<u64>()
-        )));
-        mcts2.save_vars(&guard.0);
-        mcts1.save_vars(&guard.0);
-        mcts2.load_vars(&guard.0);
+        let guard = TempFileGuard::new_bpk("mcts_save_load");
+        mcts2.save_vars(&guard);
+        mcts1.save_vars(&guard);
+        mcts2.load_vars(&guard);
 
         let (v_loaded, p_loaded) = mcts2.value_and_policy_one(&state);
         assert_eq!(v1, v_loaded);
         assert_eq!(p1, p_loaded);
+    }
+
+    #[test]
+    fn test_mcts_save_load_vars_after_train() {
+        let state = BoardState {
+            board: BoardSquare::<2, 2>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(1, 1), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let device = Device::flex();
+        let params = MctsParams {
+            num_games_per_epoch: 2,
+            num_rollouts_per_state: 4,
+            ..MctsParams::for_testing()
+        };
+        let mcts = Mcts::with_params(device.clone(), params);
+        let mut replay_buffer = ReplayBuffer::new(16);
+
+        let (trained, _) = mcts.train(&state, &mut replay_buffer);
+
+        let guard = TempFileGuard::new_bpk("mcts_save_load_after_train");
+        // Save immediately after train without calling value_and_policy or valid() first.
+        trained.save_vars(&guard);
+
+        let mut loaded = Mcts::<2, 2>::new(device);
+        loaded.load_vars(&guard);
+
+        let (v_trained, p_trained) = trained.value_and_policy_one(&state);
+        let (v_loaded, p_loaded) = loaded.value_and_policy_one(&state);
+        assert_eq!(v_trained, v_loaded);
+        assert_eq!(p_trained, p_loaded);
     }
 
     #[test]
