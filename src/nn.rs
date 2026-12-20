@@ -12,7 +12,7 @@ const NUM_PIECE_TYPES: usize = 5;
 const NUM_PLANES: usize = NUM_PLAYERS * NUM_PIECE_TYPES;
 
 const BODY_NUM_FILTERS: usize = 32;
-const BODY_NUM_LAYERS: usize = 6;
+const BODY_NUM_RES_BLOCKS: usize = 3;
 
 const VALUE_HEAD_NUM_FILTERS: usize = 1;
 const VALUE_HEAD_HIDDEN_LAYER_SIZE: usize = 64;
@@ -91,12 +91,12 @@ pub(crate) fn boards_to_tensor<'a, T: Board + 'a>(
 }
 
 #[derive(Module, Debug)]
-struct ConvBlock {
+struct ConvBn {
     conv: Conv2d,
     batch_norm: BatchNorm,
 }
 
-impl ConvBlock {
+impl ConvBn {
     fn new(
         in_channels: usize,
         out_channels: usize,
@@ -106,43 +106,66 @@ impl ConvBlock {
     ) -> Self {
         let conv = Conv2dConfig::new([in_channels, out_channels], kernel_size)
             .with_padding(padding)
+            .with_bias(false)
             .init(device);
         let batch_norm = BatchNormConfig::new(out_channels).init(device);
         Self { conv, batch_norm }
     }
 
     fn forward(&self, xs: Tensor<4>) -> Tensor<4> {
-        let x = self.conv.forward(xs);
-        let x = self.batch_norm.forward(x);
-        activation::relu(x)
+        self.batch_norm.forward(self.conv.forward(xs))
+    }
+}
+
+#[derive(Module, Debug)]
+struct ResBlock {
+    conv1: ConvBn,
+    conv2: ConvBn,
+}
+
+impl ResBlock {
+    fn new(channels: usize, device: &Device) -> Self {
+        let conv1 = ConvBn::new(
+            channels,
+            channels,
+            [3, 3],
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            device,
+        );
+        let conv2 = ConvBn::new(
+            channels,
+            channels,
+            [3, 3],
+            PaddingConfig2d::Explicit(1, 1, 1, 1),
+            device,
+        );
+        Self { conv1, conv2 }
+    }
+
+    fn forward(&self, xs: Tensor<4>) -> Tensor<4> {
+        let x = activation::relu(self.conv1.forward(xs.clone()));
+        let x = self.conv2.forward(x);
+        activation::relu(x + xs)
     }
 }
 
 #[derive(Module, Debug)]
 pub(crate) struct NNBody {
-    input_block: ConvBlock,
-    res_blocks: Vec<ConvBlock>,
+    input_block: ConvBn,
+    res_blocks: Vec<ResBlock>,
 }
 
 impl NNBody {
     pub(crate) fn new(device: &Device) -> Self {
-        let input_block = ConvBlock::new(
+        let input_block = ConvBn::new(
             NUM_PLANES,
             BODY_NUM_FILTERS,
             [3, 3],
             PaddingConfig2d::Explicit(1, 1, 1, 1),
             device,
         );
-        let res_blocks = (1..BODY_NUM_LAYERS)
-            .map(|_| {
-                ConvBlock::new(
-                    BODY_NUM_FILTERS,
-                    BODY_NUM_FILTERS,
-                    [3, 3],
-                    PaddingConfig2d::Explicit(1, 1, 1, 1),
-                    device,
-                )
-            })
+        let res_blocks = (0..BODY_NUM_RES_BLOCKS)
+            .map(|_| ResBlock::new(BODY_NUM_FILTERS, device))
             .collect();
         Self {
             input_block,
@@ -151,9 +174,9 @@ impl NNBody {
     }
 
     pub(crate) fn forward(&self, xs: Tensor<4>) -> Tensor<4> {
-        let mut x = self.input_block.forward(xs);
+        let mut x = activation::relu(self.input_block.forward(xs));
         for block in &self.res_blocks {
-            x = block.forward(x.clone()) + x;
+            x = block.forward(x);
         }
         x
     }
@@ -161,14 +184,14 @@ impl NNBody {
 
 #[derive(Module, Debug)]
 pub(crate) struct NNValueHead {
-    conv_block: ConvBlock,
+    conv_block: ConvBn,
     lin1: Linear,
     lin2: Linear,
 }
 
 impl NNValueHead {
     pub(crate) fn new(input_width: usize, input_height: usize, device: &Device) -> Self {
-        let conv_block = ConvBlock::new(
+        let conv_block = ConvBn::new(
             BODY_NUM_FILTERS,
             VALUE_HEAD_NUM_FILTERS,
             [1, 1],
@@ -190,7 +213,7 @@ impl NNValueHead {
 
     pub(crate) fn forward(&self, xs: Tensor<4>) -> Tensor<1> {
         let batch_size = xs.dims()[0];
-        let x = self.conv_block.forward(xs);
+        let x = activation::relu(self.conv_block.forward(xs));
         let x = x.flatten::<2>(1, 3);
         let x = activation::relu(self.lin1.forward(x));
         let x = activation::tanh(self.lin2.forward(x));
@@ -200,7 +223,7 @@ impl NNValueHead {
 
 #[derive(Module, Debug)]
 pub(crate) struct NNPolicyHead {
-    conv_block: ConvBlock,
+    conv_block: ConvBn,
     lin: Linear,
 }
 
@@ -211,7 +234,7 @@ impl NNPolicyHead {
         num_outputs: usize,
         device: &Device,
     ) -> Self {
-        let conv_block = ConvBlock::new(
+        let conv_block = ConvBn::new(
             BODY_NUM_FILTERS,
             POLICY_HEAD_NUM_FILTERS,
             [1, 1],
@@ -227,7 +250,7 @@ impl NNPolicyHead {
     }
 
     pub(crate) fn forward(&self, xs: Tensor<4>) -> Tensor<2> {
-        let x = self.conv_block.forward(xs);
+        let x = activation::relu(self.conv_block.forward(xs));
         let x = x.flatten::<2>(1, 3);
         self.lin.forward(x)
     }
@@ -268,6 +291,7 @@ mod tests {
     use crate::board::BoardSquare;
     use crate::coord::Coord;
     use crate::piece::Piece;
+    use burn::module::Param;
 
     use super::*;
 
@@ -373,5 +397,34 @@ mod tests {
         );
         let t = value_head.forward(body.forward(xs));
         assert_eq!(t.dims(), [2]);
+    }
+
+    #[test]
+    fn test_res_block_inhibition_and_post_add_relu() {
+        let dev = Device::flex();
+        let mut block = ResBlock::new(1, &dev);
+
+        let center_kernel = |w: f32| {
+            let mut k = [0.0f32; 9];
+            k[4] = w;
+            Param::from_tensor(Tensor::from_data(
+                TensorData::new(k.to_vec(), [1, 1, 3, 3]),
+                &dev,
+            ))
+        };
+        block.conv1.conv.weight = center_kernel(1.0);
+        block.conv2.conv.weight = center_kernel(-0.5);
+        block.conv2.batch_norm.beta =
+            Param::from_tensor(Tensor::from_data(TensorData::new(vec![-0.5f32], [1]), &dev));
+
+        let xs = Tensor::from_data(TensorData::new(vec![2.0f32, 0.5], [1, 1, 1, 2]), &dev);
+        let out = block.forward(xs).to_data().try_to_vec::<f32>().unwrap();
+
+        assert_eq!(out.len(), 2);
+        // 2.0 + (-1.5) = 0.5: inhibited below input while remaining positive.
+        assert!(out[0] > 0.0 && out[0] < 2.0);
+        assert!((out[0] - 0.5).abs() < 1e-3);
+        // 0.5 + (-0.75) = -0.25 -> clamped to 0.0 by post-add ReLU.
+        assert_eq!(out[1], 0.0);
     }
 }
