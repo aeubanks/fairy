@@ -343,6 +343,14 @@ impl<const W: usize, const H: usize> ReplayBuffer<W, H> {
         self.examples.is_empty()
     }
 
+    fn len(&self) -> usize {
+        self.examples.len()
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     fn push(&mut self, examples: impl IntoIterator<Item = MctsExample<W, H>>) {
         for example in examples {
             if self.examples.len() == self.capacity {
@@ -738,9 +746,72 @@ struct TrainingStats {
     white_wins: usize,
     black_wins: usize,
     draws: usize,
-    avg_game_length: f64,
+    positions_generated: usize,
+    training_steps: usize,
+    samples_trained: usize,
     value_loss: f64,
     policy_loss: f64,
+}
+
+impl TrainingStats {
+    fn num_games(&self) -> usize {
+        self.white_wins + self.black_wins + self.draws
+    }
+
+    fn avg_game_length(&self) -> f64 {
+        let games = self.num_games();
+        assert!(games > 0, "cannot compute avg_game_length with zero games");
+        self.positions_generated as f64 / games as f64
+    }
+}
+
+#[derive(Default)]
+struct TrainingRunSummary {
+    epochs: usize,
+    games: usize,
+    positions_generated: usize,
+    optimizer_steps: usize,
+    samples_trained: usize,
+}
+
+impl TrainingRunSummary {
+    fn record_epoch(&mut self, stats: &TrainingStats) {
+        let games = stats.num_games();
+        assert!(games > 0, "epoch must contain at least one game");
+        assert!(
+            stats.positions_generated > 0,
+            "epoch must generate at least one position"
+        );
+        self.epochs += 1;
+        self.games += games;
+        self.positions_generated += stats.positions_generated;
+        self.optimizer_steps += stats.training_steps;
+        self.samples_trained += stats.samples_trained;
+    }
+
+    fn avg_game_length(&self) -> f64 {
+        assert!(
+            self.games > 0,
+            "cannot compute avg_game_length with zero games"
+        );
+        self.positions_generated as f64 / self.games as f64
+    }
+
+    fn samples_per_position(&self) -> f64 {
+        assert!(
+            self.positions_generated > 0,
+            "cannot compute samples_per_position with zero positions"
+        );
+        self.samples_trained as f64 / self.positions_generated as f64
+    }
+
+    fn approx_epochs_in_buffer(&self, buffer_len: usize) -> f64 {
+        assert!(
+            self.epochs > 0 && self.positions_generated > 0,
+            "cannot compute approx_epochs_in_buffer with zero epochs or positions"
+        );
+        (buffer_len as f64 * self.epochs as f64) / self.positions_generated as f64
+    }
 }
 
 impl<const W: usize, const H: usize> Mcts<W, H> {
@@ -818,17 +889,16 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         let mut white_wins = 0;
         let mut black_wins = 0;
         let mut draws = 0;
-        let mut total_plies = 0;
+        let mut positions_generated = 0;
         for game in games {
             match game.outcome {
                 GameOutcome::Win(Player::White) => white_wins += 1,
                 GameOutcome::Win(Player::Black) => black_wins += 1,
                 GameOutcome::Draw => draws += 1,
             }
-            total_plies += game.examples.len();
+            positions_generated += game.examples.len();
             replay_buffer.push(game.examples);
         }
-        let avg_game_length = total_plies as f64 / num_games as f64;
         assert!(
             !replay_buffer.is_empty(),
             "replay buffer is empty after self-play"
@@ -837,8 +907,10 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         let mut rng = thread_rng();
         let mut total_value_loss = 0.0;
         let mut total_policy_loss = 0.0;
+        let mut samples_trained = 0;
         for _ in 0..self.training_steps_per_epoch {
             let batch = replay_buffer.sample_batch(self.batch_size, &mut rng);
+            samples_trained += batch.len();
             let (xs, target_vs, target_ps) = self.examples_to_training_data(&batch);
 
             let (ps, vs) = self.model.forward(xs);
@@ -855,14 +927,17 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             self.model = self.optim.step(self.learning_rate, self.model, grads);
         }
 
-        let steps = self.training_steps_per_epoch as f64;
+        let training_steps = self.training_steps_per_epoch;
+        let steps = training_steps as f64;
         (
             self,
             TrainingStats {
                 white_wins,
                 black_wins,
                 draws,
-                avg_game_length,
+                positions_generated,
+                training_steps,
+                samples_trained,
                 value_loss: total_value_loss / steps,
                 policy_loss: total_policy_loss / steps,
             },
@@ -921,16 +996,22 @@ pub fn train_ai(
         mcts.load_vars(load);
     }
     let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
+    let mut run_summary = TrainingRunSummary::default();
+    let train_timer = Timer::new();
     for epoch in 0..epochs {
         info!("-- begin epoch {epoch}/{epochs}");
 
         let timer = Timer::new();
         let (trained, stats) = mcts.train(&state, &mut replay_buffer);
         mcts = trained;
+        run_summary.record_epoch(&stats);
 
         info!(
             "outcomes: white={} black={} draw={} avg_len={:.1}",
-            stats.white_wins, stats.black_wins, stats.draws, stats.avg_game_length
+            stats.white_wins,
+            stats.black_wins,
+            stats.draws,
+            stats.avg_game_length()
         );
         info!("value loss:  {}", stats.value_loss);
         info!("policy loss: {}", stats.policy_loss);
@@ -946,7 +1027,7 @@ pub fn train_ai(
                 stats.white_wins,
                 stats.black_wins,
                 stats.draws,
-                stats.avg_game_length,
+                stats.avg_game_length(),
             )
             .unwrap();
         }
@@ -971,6 +1052,34 @@ pub fn train_ai(
                 eval.wins, eval.draws, eval.losses, score
             );
         }
+    }
+
+    if epochs > 0 {
+        let total_elapsed = train_timer.elapsed();
+        let buffer_len = replay_buffer.len();
+        let buffer_capacity = replay_buffer.capacity();
+        let buffer_fill_pct = 100.0 * buffer_len as f64 / buffer_capacity as f64;
+        info!(
+            "training summary: epochs={} games={} positions={} avg_len={:.1} elapsed={:?}",
+            run_summary.epochs,
+            run_summary.games,
+            run_summary.positions_generated,
+            run_summary.avg_game_length(),
+            total_elapsed,
+        );
+        info!(
+            "replay buffer: {}/{} ({:.1}% full, ~{:.1} epochs)",
+            buffer_len,
+            buffer_capacity,
+            buffer_fill_pct,
+            run_summary.approx_epochs_in_buffer(buffer_len),
+        );
+        info!(
+            "training reuse: steps={} samples={} samples_per_pos={:.2}",
+            run_summary.optimizer_steps,
+            run_summary.samples_trained,
+            run_summary.samples_per_position(),
+        );
     }
 
     println!("---------------------------");
@@ -1435,10 +1544,15 @@ mod tests {
         assert_eq!(stats.black_wins, 1);
         assert_eq!(stats.draws, 0);
         assert_eq!(stats.white_wins + stats.black_wins + stats.draws, 1);
-        assert_eq!(stats.avg_game_length, 2.0);
+        assert_eq!(stats.num_games(), 1);
+        assert_eq!(stats.positions_generated, 2);
+        assert_eq!(stats.training_steps, 2);
+        assert_eq!(stats.samples_trained, 4);
+        assert_eq!(stats.avg_game_length(), 2.0);
         assert!(stats.value_loss.is_finite());
         assert!(stats.policy_loss.is_finite());
-        assert_eq!(replay_buffer.examples.len(), 2);
+        assert_eq!(replay_buffer.len(), 2);
+        assert_eq!(replay_buffer.capacity(), 16);
         let record1 = trained.optim.to_record();
         assert!(!record1.is_empty());
         let (after_v, _) = trained.search().value_and_policy(&state);
@@ -1450,10 +1564,14 @@ mod tests {
         assert_eq!(stats2.black_wins, 1);
         assert_eq!(stats2.draws, 0);
         assert_eq!(stats2.white_wins + stats2.black_wins + stats2.draws, 1);
-        assert_eq!(stats2.avg_game_length, 2.0);
+        assert_eq!(stats2.num_games(), 1);
+        assert_eq!(stats2.positions_generated, 2);
+        assert_eq!(stats2.training_steps, 2);
+        assert_eq!(stats2.samples_trained, 8);
+        assert_eq!(stats2.avg_game_length(), 2.0);
         assert!(stats2.value_loss.is_finite());
         assert!(stats2.policy_loss.is_finite());
-        assert_eq!(replay_buffer.examples.len(), 4);
+        assert_eq!(replay_buffer.len(), 4);
         let record2 = trained.optim.to_record();
         assert!(!record2.is_empty());
         assert_eq!(record2.len(), record1.len());
@@ -1461,6 +1579,41 @@ mod tests {
         let (after_v2, _) = trained.search().value_and_policy(&state);
         assert!((-1.0..=1.0).contains(&after_v2));
         assert_ne!(after_v, after_v2);
+    }
+
+    #[test]
+    fn test_training_run_summary() {
+        let mut summary = TrainingRunSummary::default();
+        summary.record_epoch(&TrainingStats {
+            white_wins: 1,
+            black_wins: 1,
+            draws: 1,
+            positions_generated: 20,
+            training_steps: 4,
+            samples_trained: 32,
+            value_loss: 0.5,
+            policy_loss: 1.0,
+        });
+        summary.record_epoch(&TrainingStats {
+            white_wins: 2,
+            black_wins: 2,
+            draws: 1,
+            positions_generated: 44,
+            training_steps: 4,
+            samples_trained: 64,
+            value_loss: 0.4,
+            policy_loss: 0.8,
+        });
+
+        assert_eq!(summary.epochs, 2);
+        assert_eq!(summary.games, 8);
+        assert_eq!(summary.positions_generated, 64);
+        assert_eq!(summary.optimizer_steps, 8);
+        assert_eq!(summary.samples_trained, 96);
+        assert_eq!(summary.avg_game_length(), 8.0);
+        assert_eq!(summary.samples_per_position(), 1.5);
+        assert_eq!(summary.approx_epochs_in_buffer(64), 2.0);
+        assert_eq!(summary.approx_epochs_in_buffer(48), 1.5);
     }
 
     #[test]
@@ -1487,7 +1640,7 @@ mod tests {
         assert_eq!(stats.black_wins, num_games);
         assert_eq!(stats.draws, 0);
         assert_eq!(stats.white_wins + stats.black_wins + stats.draws, num_games);
-        assert_eq!(stats.avg_game_length, 2.0);
+        assert_eq!(stats.avg_game_length(), 2.0);
         assert_eq!(replay_buffer.examples.len(), num_games * 2);
         assert!(stats.value_loss.is_finite());
         assert!(stats.policy_loss.is_finite());
@@ -1515,7 +1668,7 @@ mod tests {
         assert_eq!(white_stats.white_wins, 2);
         assert_eq!(white_stats.black_wins, 0);
         assert_eq!(white_stats.draws, 0);
-        assert_eq!(white_stats.avg_game_length, 1.0);
+        assert_eq!(white_stats.avg_game_length(), 1.0);
 
         let draw_state = forced_cycle_state();
         let mut draw_buf = ReplayBuffer::new(16);
@@ -1524,7 +1677,7 @@ mod tests {
         assert_eq!(draw_stats.white_wins, 0);
         assert_eq!(draw_stats.black_wins, 0);
         assert_eq!(draw_stats.draws, 2);
-        assert_eq!(draw_stats.avg_game_length, 4.0);
+        assert_eq!(draw_stats.avg_game_length(), 4.0);
     }
 
     struct TempFileGuard(PathBuf);
