@@ -417,7 +417,7 @@ struct Mcts<const W: usize, const H: usize> {
 }
 
 const MAX_DEPTH: usize = 200;
-const REPLAY_BUFFER_CAPACITY: usize = 20_000;
+const REPLAY_BUFFER_CAPACITY: usize = 100_000;
 const DIRICHLET_ALPHA: f64 = 0.3;
 const DIRICHLET_NOISE_WEIGHT: f32 = 0.25;
 const TEMPERATURE_DROP_PLY: usize = 12;
