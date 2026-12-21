@@ -745,7 +745,8 @@ mod tests {
         let ts = TestSearch::for_testing();
         let game = ts.search().get_examples(&state).unwrap();
         let examples = game.examples;
-        assert!(examples.len() > 4);
+        // Shortest legal king capture on presets::mini() is 3 plies (knight jump + capture).
+        assert!(examples.len() >= 3);
         assert!(examples.len() <= MAX_DEPTH);
         let first_player = examples[0].state.player;
         let first_reward = examples[0].reward;
@@ -816,7 +817,7 @@ mod tests {
 
     #[test]
     fn test_obvious_best_move() {
-        let ts = TestSearch::<2, 2>::for_testing();
+        let ts = TestSearch::<2, 2>::with_options(NNConfig::default(), 1.0, 50);
         let state = BoardState {
             board: BoardSquare::<2, 2>::with_pieces(&[
                 (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
@@ -827,7 +828,7 @@ mod tests {
         let search = ts.search();
         let mut visited = FxHashSet::default();
         let mut node = search.create_node(&state, &visited).unwrap();
-        for _ in 0..20 {
+        for _ in 0..ts.num_rollouts_per_state {
             search
                 .perform_one_rollout(&mut node, &state, &mut visited)
                 .unwrap();

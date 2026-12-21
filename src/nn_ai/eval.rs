@@ -614,7 +614,7 @@ mod tests {
             SearchConfig {
                 all_possible_moves_idx: &moves_2x2,
                 exploration_factor: 1.0,
-                num_rollouts_per_state: 20,
+                num_rollouts_per_state: 50,
             },
             &model_2x2,
             device,
@@ -753,7 +753,7 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let choice_ts = TestSearch::<2, 2>::with_rollouts(20);
+        let choice_ts = TestSearch::<2, 2>::with_options(NNConfig::default(), 1.0, 50);
         let stats = eval_vs_random(
             choice_ts.search_config(),
             &choice_ts.model,
