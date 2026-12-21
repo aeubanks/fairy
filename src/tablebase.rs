@@ -15,7 +15,7 @@
 //   We can parallelize by partitioning the previous positions
 //     There may be overlap in the new positions between partitions so make sure to deduplicate
 
-use crate::board::{board_square_to_piece, Board, BoardSquare, Move};
+use crate::board::{Board, BoardSquare, Move, board_square_to_piece};
 use crate::coord::Coord;
 use crate::moves::{
     all_legal_moves, all_legal_moves_to_end_at_board_captures,

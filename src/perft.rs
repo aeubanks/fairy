@@ -116,11 +116,7 @@ pub fn fen(fen: &str) -> Position<BoardSquare<8, 8>> {
     let player = {
         let turn = space_split[1];
         assert!(turn == "w" || turn == "b");
-        if turn == "w" {
-            White
-        } else {
-            Black
-        }
+        if turn == "w" { White } else { Black }
     };
 
     {

@@ -1,6 +1,6 @@
 mod common;
 
-use common::{fairy_criterion, FairyCriterion};
+use common::{FairyCriterion, fairy_criterion};
 use criterion::{criterion_group, criterion_main};
 
 use fairy::piece::{Type::*, *};

@@ -397,8 +397,8 @@ impl<Req, Resp> Drop for BatchWorker<Req, Resp> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(5);
 

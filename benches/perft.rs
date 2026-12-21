@@ -1,9 +1,9 @@
 mod common;
 
-use common::{fairy_criterion, FairyCriterion};
+use common::{FairyCriterion, fairy_criterion};
 use criterion::{black_box, criterion_group, criterion_main};
 use fairy::board::presets;
-use fairy::perft::{fen, perft, perft_all, Position};
+use fairy::perft::{Position, fen, perft, perft_all};
 use fairy::player::Player::*;
 
 fn run_perft_all(c: &mut FairyCriterion) {

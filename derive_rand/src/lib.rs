@@ -1,7 +1,7 @@
 extern crate proc_macro;
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{parse_macro_input, DeriveInput};
+use syn::{DeriveInput, parse_macro_input};
 
 #[proc_macro_derive(Rand)]
 pub fn derive(input: TokenStream) -> TokenStream {
@@ -37,7 +37,7 @@ fn rand_derive_impl(input: &DeriveInput) -> TokenStream {
             let a = vals.next().unwrap();
             let b = vals.next().unwrap();
             assert!(vals.next().is_none());
-            quote! { if __rng.gen() { #ty::#b } else { #ty::#a } }
+            quote! { if __rng.r#gen() { #ty::#b } else { #ty::#a } }
         }
         _ => {
             let qs = vals

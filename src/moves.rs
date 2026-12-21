@@ -448,7 +448,7 @@ pub fn all_legal_moves_to_end_at_board_no_captures<T: Board>(
 mod tests {
     use super::*;
     use crate::board::{BoardPiece, BoardSquare};
-    use rand::{thread_rng, Rng};
+    use rand::{Rng, thread_rng};
 
     fn is_in_check<T: Board>(board: &T, player: Player) -> bool {
         is_under_attack(board, board.king_coord(player), player)
@@ -1510,7 +1510,7 @@ mod tests {
 
     fn rand_non_king_type<R: Rng + ?Sized>(rng: &mut R) -> Type {
         loop {
-            match rng.gen::<Type>() {
+            match rng.r#gen::<Type>() {
                 King => {}
                 t => return t,
             }
@@ -1543,7 +1543,7 @@ mod tests {
         }
 
         for _ in 0..2 {
-            let piece = Piece::new(rng.gen::<Player>(), rand_non_king_type(rng));
+            let piece = Piece::new(rng.r#gen::<Player>(), rand_non_king_type(rng));
             add_piece_to_rand_coord(rng, &mut board, piece);
         }
 
@@ -1558,7 +1558,7 @@ mod tests {
             add_piece_to_rand_coord(rng, &mut board, Piece::new(player, King));
         }
 
-        if rng.gen() {
+        if rng.r#gen() {
             for y in 0..H as i8 {
                 for x in 0..W as i8 {
                     let coord = Coord::new(x, y);
@@ -1567,7 +1567,7 @@ mod tests {
                     }
                     if rng.gen_bool(1.0 / 8.0) {
                         let piece = Piece::new(
-                            rng.gen::<Player>(),
+                            rng.r#gen::<Player>(),
                             rand_non_king_type_for_coord(rng, coord, H as i8),
                         );
                         board.add_piece(coord, piece);

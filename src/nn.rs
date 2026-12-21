@@ -535,8 +535,8 @@ impl PolicyValueNet {
 
 #[cfg(test)]
 mod tests {
-    use crate::board::presets;
     use crate::board::BoardSquare;
+    use crate::board::presets;
     use crate::coord::Coord;
     use crate::piece::Piece;
     use burn::module::Param;

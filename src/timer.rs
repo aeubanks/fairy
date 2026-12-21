@@ -1,4 +1,4 @@
-use log::{max_level, LevelFilter};
+use log::{LevelFilter, max_level};
 use std::time::{Duration, Instant};
 
 pub struct Timer(Option<Instant>);

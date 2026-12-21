@@ -1,16 +1,16 @@
-use crate::board::{board_piece_to_square, Board};
+use crate::board::{Board, board_piece_to_square};
 use crate::coord::Coord;
-use crate::nn::{boards_to_tensor, ComputeDevice, NNBody, NNConfig, NNPolicyHead, NNValueHead};
+use crate::nn::{ComputeDevice, NNBody, NNConfig, NNPolicyHead, NNValueHead, boards_to_tensor};
 use crate::piece::{Piece, Type};
 use crate::player::Player;
-use crate::tablebase::{generate_tablebase, PieceSet, TBBoard, TBMoveType, Tablebase};
+use crate::tablebase::{PieceSet, TBBoard, TBMoveType, Tablebase, generate_tablebase};
 use crate::timer::Timer;
 use burn::module::Module;
 use burn::nn::loss::{CrossEntropyLossConfig, MseLoss, Reduction};
 use burn::optim::{AdamConfig, GradientsParams};
 use burn::tensor::{Device, Int, Tensor, TensorData};
 use log::info;
-use rand::{thread_rng, Rng};
+use rand::{Rng, thread_rng};
 
 #[derive(Module, Debug)]
 struct PolicyNet {
@@ -107,7 +107,7 @@ fn rand_board_for_tablebase<const W: usize, const H: usize>() -> TBBoard<W, H> {
     let mut add_rand_piece = || {
         add_piece(
             &mut b,
-            Piece::new(rng.gen(), [Queen, Rook, Knight][rng.gen_range(0..3)]),
+            Piece::new(rng.r#gen(), [Queen, Rook, Knight][rng.gen_range(0..3)]),
         );
     };
     add_rand_piece();

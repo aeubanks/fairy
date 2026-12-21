@@ -1,5 +1,5 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use fairy::board::{presets, Board, Move};
+use fairy::board::{Board, Move, presets};
 use fairy::coord::Coord;
 use fairy::moves::all_legal_moves;
 use fairy::nn::{ComputeDevice, NNConfigOverrides};
@@ -7,7 +7,7 @@ use fairy::nn_ai::{DrawReason, GameState, GameTermination, NnMove, NnPlayer};
 use fairy::piece::{Type::*, *};
 use fairy::player::{Player, Player::*};
 use fairy::tablebase::*;
-use fairy::tablebase::{generate_tablebase, Tablebase};
+use fairy::tablebase::{Tablebase, generate_tablebase};
 use fairy::timer::Timer;
 use fairy::{nn_ai, nn_tablebase};
 use log::info;
@@ -233,7 +233,7 @@ fn play_game(args: PlayArgs) -> std::io::Result<()> {
 }
 
 fn run_perft() {
-    use fairy::perft::{perft, Position};
+    use fairy::perft::{Position, perft};
     println!(
         "perft(4): {}",
         perft(
@@ -1131,9 +1131,11 @@ mod tests {
             &mut out,
         )
         .unwrap();
-        assert!(String::from_utf8(out)
-            .unwrap()
-            .contains("Draw (stalemate)!"));
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("Draw (stalemate)!")
+        );
 
         // Opponent::Human: repetition draw on 1x6 forced-cycle board.
         let mut out = Vec::new();
@@ -1151,9 +1153,11 @@ mod tests {
             &mut out,
         )
         .unwrap();
-        assert!(String::from_utf8(out)
-            .unwrap()
-            .contains("Draw (repetition)!"));
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("Draw (repetition)!")
+        );
 
         // Opponent::Cpu with a 1x2 tablebase: AI moves first as White and wins.
         let wk = Piece::new(White, King);

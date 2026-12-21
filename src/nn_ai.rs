@@ -1,8 +1,8 @@
-use crate::batch_eval::{BatchQueue, BatchWorker, Stopped, DEFAULT_FLUSH_TIMEOUT};
-use crate::board::{presets, Board, BoardSquare, Move};
+use crate::batch_eval::{BatchQueue, BatchWorker, DEFAULT_FLUSH_TIMEOUT, Stopped};
+use crate::board::{Board, BoardSquare, Move, presets};
 use crate::coord::Coord;
 use crate::moves;
-use crate::nn::{boards_to_tensor, ComputeDevice, NNConfig, NNConfigOverrides, PolicyValueNet};
+use crate::nn::{ComputeDevice, NNConfig, NNConfigOverrides, PolicyValueNet, boards_to_tensor};
 use crate::piece::Type;
 use crate::player::Player;
 use crate::timer::Timer;
@@ -16,7 +16,7 @@ use derive_enum::EnumFrom;
 use log::info;
 use rand::distributions::Open01;
 use rand::rngs::StdRng;
-use rand::{thread_rng, Rng, SeedableRng};
+use rand::{Rng, SeedableRng, thread_rng};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
@@ -841,7 +841,7 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
                 let best_move = *parent
                     .policy
                     .iter()
-                    .max_by(|(&m1, &p1), (&m2, &p2)| u(m1, p1).total_cmp(&u(m2, p2)))
+                    .max_by(|&(&m1, &p1), &(&m2, &p2)| u(m1, p1).total_cmp(&u(m2, p2)))
                     .unwrap()
                     .0;
 
@@ -2398,7 +2398,7 @@ pub fn play_match(config: MatchConfig) {
         config.exploration_factor
     );
 
-    let seed = config.seed.unwrap_or_else(|| thread_rng().gen());
+    let seed = config.seed.unwrap_or_else(|| thread_rng().r#gen());
     let exec = EvalExecution::for_device(
         config.device,
         config.inference_batch_size,
@@ -3278,7 +3278,7 @@ mod tests {
             Self(std::env::temp_dir().join(format!(
                 "fairy_{prefix}_{}_{}.bpk",
                 std::process::id(),
-                thread_rng().gen::<u64>()
+                thread_rng().r#gen::<u64>()
             )))
         }
     }
@@ -3682,9 +3682,10 @@ mod tests {
         for _ in 0..64 {
             let draw = sample_dirichlet(8, 0.01, &mut rng);
             let sum: f32 = draw.iter().sum();
-            assert!(draw
-                .iter()
-                .all(|&x| x.is_finite() && (0.0..=1.0).contains(&x)));
+            assert!(
+                draw.iter()
+                    .all(|&x| x.is_finite() && (0.0..=1.0).contains(&x))
+            );
             assert!((sum - 1.0).abs() < 1e-5);
         }
     }

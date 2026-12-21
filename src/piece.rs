@@ -177,10 +177,10 @@ impl std::fmt::Debug for Piece {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use static_assertions::const_assert_eq;
-    use std::collections::HashSet;
     use Player::*;
     use Type::*;
+    use static_assertions::const_assert_eq;
+    use std::collections::HashSet;
 
     #[test]
     fn test_piece() {

@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use criterion::{
-    measurement::{Measurement, ValueFormatter},
     Criterion,
+    measurement::{Measurement, ValueFormatter},
 };
 use perf_event::{Builder, Counter};
 

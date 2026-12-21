@@ -536,7 +536,7 @@ pub mod presets {
         let mut odds = [None; 5];
         evens[rng.gen_range(0..5)] = Some(Bishop);
         odds[rng.gen_range(0..5)] = Some(Bishop);
-        let (qa1, qa2) = if rng.gen() {
+        let (qa1, qa2) = if rng.r#gen() {
             (Queen, Cardinal)
         } else {
             (Cardinal, Queen)
