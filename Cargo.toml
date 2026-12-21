@@ -28,7 +28,7 @@ log = "0.4"
 env_logger = "0.11"
 miniz_oxide = "0.8"
 clap = { version = "4.1", features = ["derive"] }
-burn = { version = "0.22.1", default-features = false, features = ["std", "optim", "flex", "store"] }
+burn = { version = "0.22.1", default-features = false, features = ["std", "optim", "flex", "cuda", "fusion", "store"] }
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }

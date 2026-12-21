@@ -1,6 +1,6 @@
 use crate::board::{board_piece_to_square, Board};
 use crate::coord::Coord;
-use crate::nn::{boards_to_tensor, NNBody, NNConfig, NNPolicyHead, NNValueHead};
+use crate::nn::{boards_to_tensor, ComputeDevice, NNBody, NNConfig, NNPolicyHead, NNValueHead};
 use crate::piece::{Piece, Type};
 use crate::player::Player;
 use crate::tablebase::{generate_tablebase, PieceSet, TBBoard, TBMoveType, Tablebase};
@@ -159,9 +159,11 @@ pub fn train_nn_tablebase_policy<const W: usize, const H: usize>(
     num_boards_per_epoch: usize,
     num_boards_to_evaluate: usize,
     nn_config: NNConfig,
+    compute_device: ComputeDevice,
 ) {
-    let device = Device::flex();
+    let device = compute_device.to_burn_device();
     let train_device = device.clone().autodiff();
+    info!("training tablebase policy NN on device {compute_device}");
 
     let tb = tablebase::<W, H>();
 
@@ -217,9 +219,11 @@ pub fn train_nn_tablebase_value<const W: usize, const H: usize>(
     num_boards_per_epoch: usize,
     num_boards_to_evaluate: usize,
     nn_config: NNConfig,
+    compute_device: ComputeDevice,
 ) {
-    let device = Device::flex();
+    let device = compute_device.to_burn_device();
     let train_device = device.clone().autodiff();
+    info!("training tablebase value NN on device {compute_device}");
 
     let tb = tablebase::<W, H>();
 
@@ -275,11 +279,11 @@ mod tests {
 
     #[test]
     fn test_train_nn_tablebase_policy() {
-        train_nn_tablebase_policy::<4, 4>(1, 3, 1, NNConfig::default());
+        train_nn_tablebase_policy::<4, 4>(1, 3, 1, NNConfig::default(), ComputeDevice::Cpu);
     }
 
     #[test]
     fn test_train_nn_tablebase_value() {
-        train_nn_tablebase_value::<4, 4>(1, 3, 1, NNConfig::default());
+        train_nn_tablebase_value::<4, 4>(1, 3, 1, NNConfig::default(), ComputeDevice::Cpu);
     }
 }

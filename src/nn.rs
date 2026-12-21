@@ -7,7 +7,58 @@ use burn::nn::{BatchNorm, BatchNormConfig, Linear, LinearConfig, PaddingConfig2d
 use burn::tensor::activation;
 use burn::tensor::{Device, Tensor, TensorData};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::num::NonZeroUsize;
+use std::str::FromStr;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ComputeDevice {
+    #[default]
+    Cpu,
+    Cuda(usize),
+}
+
+impl ComputeDevice {
+    pub(crate) fn to_burn_device(self) -> Device {
+        match self {
+            Self::Cpu => Device::flex(),
+            Self::Cuda(idx) => Device::cuda(idx),
+        }
+    }
+}
+
+impl fmt::Display for ComputeDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cpu => f.write_str("cpu"),
+            Self::Cuda(idx) => write!(f, "cuda:{idx}"),
+        }
+    }
+}
+
+impl FromStr for ComputeDevice {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "cpu" | "flex" => Ok(Self::Cpu),
+            "cuda" => Ok(Self::Cuda(0)),
+            _ => {
+                if let Some(rest) = s.strip_prefix("cuda:") {
+                    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                        let idx = rest
+                            .parse::<usize>()
+                            .map_err(|err| format!("invalid CUDA device index in {s:?}: {err}"))?;
+                        return Ok(Self::Cuda(idx));
+                    }
+                }
+                Err(format!(
+                    "invalid compute device {s:?}: expected \"cpu\", \"flex\", \"cuda\", or \"cuda:<N>\""
+                ))
+            }
+        }
+    }
+}
 
 const NUM_PLAYERS: usize = 2;
 const NUM_PIECE_TYPES: usize = 5;
@@ -808,5 +859,100 @@ mod tests {
         assert!((out[0] - 0.5).abs() < 1e-3);
         // 0.5 + (-0.75) = -0.25 -> clamped to 0.0 by post-add ReLU.
         assert_eq!(out[1], 0.0);
+    }
+
+    #[test]
+    fn test_compute_device_parse_and_display() {
+        assert_eq!(ComputeDevice::default(), ComputeDevice::Cpu);
+
+        for (raw, expected) in [
+            ("cpu", ComputeDevice::Cpu),
+            ("flex", ComputeDevice::Cpu),
+            ("cuda", ComputeDevice::Cuda(0)),
+            ("cuda:0", ComputeDevice::Cuda(0)),
+            ("cuda:1", ComputeDevice::Cuda(1)),
+            ("cuda:12", ComputeDevice::Cuda(12)),
+        ] {
+            assert_eq!(raw.parse::<ComputeDevice>(), Ok(expected), "input={raw:?}");
+        }
+
+        for device in [
+            ComputeDevice::Cpu,
+            ComputeDevice::Cuda(0),
+            ComputeDevice::Cuda(3),
+        ] {
+            let formatted = device.to_string();
+            assert_eq!(
+                formatted.parse::<ComputeDevice>(),
+                Ok(device),
+                "round-trip failed for {device:?} -> {formatted:?}"
+            );
+        }
+        assert_eq!(ComputeDevice::Cpu.to_string(), "cpu");
+        assert_eq!(ComputeDevice::Cuda(0).to_string(), "cuda:0");
+        assert_eq!(ComputeDevice::Cuda(2).to_string(), "cuda:2");
+
+        for invalid in [
+            "",
+            "cuda:",
+            "cuda:-1",
+            "cuda:+0",
+            "cuda: 0",
+            "cuda:0 ",
+            " cpu",
+            "cpu ",
+            "cuda:abc",
+            "cuda:99999999999999999999999999999999",
+            "CPU",
+            "CUDA",
+            "wgpu",
+            "gpu",
+            "metal",
+        ] {
+            assert!(
+                invalid.parse::<ComputeDevice>().is_err(),
+                "expected error for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA runtime"]
+    fn test_policy_value_net_cuda_matches_cpu() {
+        let cpu_dev = ComputeDevice::Cpu.to_burn_device();
+        let cuda_dev = ComputeDevice::Cuda(0).to_burn_device();
+
+        let boards = [presets::los_alamos(), BoardSquare::<6, 6>::default()];
+        let inputs = [(&boards[0], Player::White), (&boards[1], Player::Black)];
+        let xs_cpu = boards_to_tensor(inputs, &cpu_dev);
+        let xs_cuda = boards_to_tensor(inputs, &cuda_dev);
+
+        let config = NNConfig::DEFAULT;
+        let cpu_net = PolicyValueNet::new(6, 6, 37, config, &cpu_dev);
+        let cuda_net = cpu_net.clone().to_device(&cuda_dev);
+        assert_eq!(cuda_net.config(), config);
+
+        let (ps_cpu, vs_cpu) = cpu_net.forward(xs_cpu);
+        let (ps_cuda, vs_cuda) = cuda_net.forward(xs_cuda);
+
+        let ps_cpu = ps_cpu.into_data().try_to_vec::<f32>().unwrap();
+        let ps_cuda = ps_cuda.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(ps_cpu.len(), ps_cuda.len());
+        for (i, (a, b)) in ps_cpu.iter().zip(&ps_cuda).enumerate() {
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-4,
+                "policy logit mismatch at {i}: cpu={a}, cuda={b}"
+            );
+        }
+
+        let vs_cpu = vs_cpu.into_data().try_to_vec::<f32>().unwrap();
+        let vs_cuda = vs_cuda.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(vs_cpu.len(), vs_cuda.len());
+        for (i, (a, b)) in vs_cpu.iter().zip(&vs_cuda).enumerate() {
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-4,
+                "value output mismatch at {i}: cpu={a}, cuda={b}"
+            );
+        }
     }
 }

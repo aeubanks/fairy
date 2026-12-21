@@ -1,7 +1,7 @@
 use crate::board::{presets, Board, BoardSquare, Move};
 use crate::coord::Coord;
 use crate::moves;
-use crate::nn::{boards_to_tensor, NNConfig, NNConfigOverrides, PolicyValueNet};
+use crate::nn::{boards_to_tensor, ComputeDevice, NNConfig, NNConfigOverrides, PolicyValueNet};
 use crate::piece::Type;
 use crate::player::Player;
 use crate::timer::Timer;
@@ -584,6 +584,7 @@ impl<const W: usize, const H: usize> NnPlayer<W, H> {
         path: impl AsRef<Path>,
         num_rollouts_per_state: NonZeroUsize,
         exploration_factor: f32,
+        compute_device: ComputeDevice,
     ) -> Result<Self, String> {
         if !exploration_factor.is_finite() || exploration_factor < 0.0 {
             return Err(format!(
@@ -592,7 +593,7 @@ impl<const W: usize, const H: usize> NnPlayer<W, H> {
         }
         let all_possible_moves_idx = all_possible_moves_idx(W as i8, H as i8);
         let num_moves = all_possible_moves_idx.len();
-        let device = Device::flex();
+        let device = compute_device.to_burn_device();
         let model = Arc::new(try_load_model::<W, H>(path, num_moves, &device)?);
         Ok(Self {
             all_possible_moves_idx,
@@ -635,11 +636,11 @@ fn resolve_train_nn_config(
 
 impl<const W: usize, const H: usize> Mcts<W, H> {
     #[cfg(test)]
-    fn new(device: Device) -> Self {
-        Self::with_params(device, MctsParams::default())
+    fn new(compute_device: ComputeDevice) -> Self {
+        Self::with_params(compute_device, MctsParams::default())
     }
 
-    fn with_params(device: Device, params: MctsParams) -> Self {
+    fn with_params(compute_device: ComputeDevice, params: MctsParams) -> Self {
         assert!(params.batch_size > 0, "batch size must be positive");
         assert!(
             params.training_steps_per_epoch > 0,
@@ -655,6 +656,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         );
         let all_possible_moves_idx = all_possible_moves_idx(W as i8, H as i8);
         let num_moves = all_possible_moves_idx.len();
+        let device = compute_device.to_burn_device();
         let train_device = device.clone().autodiff();
         let model = PolicyValueNet::new(W, H, num_moves, params.nn_config, &train_device);
         let optim = AdamWConfig::new().with_weight_decay(1e-4).init();
@@ -1574,9 +1576,11 @@ pub fn train_ai(
     num_games_per_epoch: usize,
     num_rollouts_per_state: usize,
     nn_config_overrides: NNConfigOverrides,
+    compute_device: ComputeDevice,
 ) {
     let nn_config = resolve_train_nn_config(load_vars_path.as_deref(), nn_config_overrides)
         .unwrap_or_else(|err| panic!("{err}"));
+    info!("device: {compute_device}");
     info!("NN config: {nn_config:?}");
 
     let mut stats_file = stats_path.map(|p| {
@@ -1593,7 +1597,6 @@ pub fn train_ai(
         player: Player::White,
     };
 
-    let device = Device::flex();
     let params = MctsParams {
         exploration_factor,
         learning_rate,
@@ -1602,7 +1605,7 @@ pub fn train_ai(
         nn_config,
         ..MctsParams::default()
     };
-    let mut mcts = Mcts::with_params(device, params);
+    let mut mcts = Mcts::with_params(compute_device, params);
     if let Some(load) = &load_vars_path {
         info!("loading weights from {load:?}");
         mcts.load_vars(load);
@@ -1737,6 +1740,7 @@ pub fn play_match(
     exploration_factor: f32,
     opening_plies: usize,
     seed: Option<u64>,
+    compute_device: ComputeDevice,
 ) {
     assert!(
         num_games > 0 && num_games.is_multiple_of(2),
@@ -1753,7 +1757,7 @@ pub fn play_match(
 
     let seed = seed.unwrap_or_else(|| thread_rng().gen());
     info!(
-        "match seed={seed}, games={num_games}, rollouts={num_rollouts_per_state}, exploration={exploration_factor}, opening_plies={opening_plies}"
+        "match device={compute_device}, seed={seed}, games={num_games}, rollouts={num_rollouts_per_state}, exploration={exploration_factor}, opening_plies={opening_plies}"
     );
 
     let starting_state = BoardState {
@@ -1763,7 +1767,7 @@ pub fn play_match(
     let all_possible_moves_idx =
         all_possible_moves_idx(starting_state.board.width(), starting_state.board.height());
     let num_moves = all_possible_moves_idx.len();
-    let device = Device::flex();
+    let device = compute_device.to_burn_device();
 
     info!("loading model A from {:?}", model_a_path);
     let model_a = Arc::new(load_model::<6, 6>(&model_a_path, num_moves, &device));
@@ -1853,8 +1857,7 @@ mod tests {
             player: Player::White,
         };
 
-        let dev = Device::flex();
-        let mcts = Mcts::new(dev);
+        let mcts = Mcts::new(ComputeDevice::Cpu);
         let game = mcts.search().get_examples(&state);
         assert_eq!(game.outcome, GameOutcome::Win(Player::White));
         let examples = game.examples;
@@ -1882,8 +1885,7 @@ mod tests {
             player: Player::White,
         };
 
-        let dev = Device::flex();
-        let mcts = Mcts::new(dev);
+        let mcts = Mcts::new(ComputeDevice::Cpu);
         let game = mcts.search().get_examples(&state);
         assert_eq!(game.outcome, GameOutcome::Win(Player::Black));
         let examples = game.examples;
@@ -1927,8 +1929,7 @@ mod tests {
     fn test_get_examples_immediate_draw_repetition() {
         let state = forced_cycle_state();
 
-        let dev = Device::flex();
-        let mcts = Mcts::new(dev);
+        let mcts = Mcts::new(ComputeDevice::Cpu);
         let game = mcts.search().get_examples(&state);
         assert_eq!(game.outcome, GameOutcome::Draw);
         assert_eq!(game.examples.len(), 4);
@@ -1944,7 +1945,7 @@ mod tests {
             num_rollouts_per_state: 3,
             ..MctsParams::for_testing()
         };
-        let mcts = Mcts::with_params(Device::flex(), params);
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         let game = mcts.search().get_examples(&state);
         assert_eq!(game.outcome, GameOutcome::Draw);
         assert_eq!(game.examples.len(), 4);
@@ -1971,7 +1972,7 @@ mod tests {
         };
         let stalemated = pre_stalemate.make_move(forced_push);
 
-        let mcts = Mcts::with_params(Device::flex(), MctsParams::for_testing());
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, MctsParams::for_testing());
         let search = mcts.search();
 
         // Reaching stalemate after White's forced push yields a draw example.
@@ -2022,7 +2023,7 @@ mod tests {
         };
         let mut visited = dummy_visited_states(MAX_DEPTH - 1);
 
-        let mcts = Mcts::<3, 3>::new(Device::flex());
+        let mcts = Mcts::<3, 3>::new(ComputeDevice::Cpu);
         let search = mcts.search();
         let mut node = search.create_node(&state, &visited);
         for _ in 0..2 {
@@ -2057,8 +2058,7 @@ mod tests {
             player: Player::White,
         };
 
-        let dev = Device::flex();
-        let mcts = Mcts::with_params(dev, MctsParams::for_testing());
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, MctsParams::for_testing());
         let game = mcts.search().get_examples(&state);
         let examples = game.examples;
         assert!(examples.len() > 4);
@@ -2098,8 +2098,7 @@ mod tests {
             player: Player::White,
         };
 
-        let dev = Device::flex();
-        let mcts = Mcts::new(dev);
+        let mcts = Mcts::new(ComputeDevice::Cpu);
         let (v, p) = mcts.search().value_and_policy(&state);
         assert!((-1.0..=1.0).contains(&v));
         let prob_sum = p.iter().fold(0.0, |total, (_, &p)| total + p);
@@ -2151,8 +2150,7 @@ mod tests {
 
     #[test]
     fn test_mcts_white_black() {
-        let dev = Device::flex();
-        let mcts = Mcts::new(dev);
+        let mcts = Mcts::new(ComputeDevice::Cpu);
         let search = mcts.search();
         let (v1, _) = search.value_and_policy(&BoardState {
             board: presets::mini(),
@@ -2167,8 +2165,7 @@ mod tests {
 
     #[test]
     fn test_obvious_best_move() {
-        let dev = Device::flex();
-        let mcts = Mcts::with_params(dev, MctsParams::for_testing());
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, MctsParams::for_testing());
         let state = BoardState {
             board: BoardSquare::<2, 2>::with_pieces(&[
                 (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
@@ -2276,7 +2273,7 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let batch_size = params.batch_size;
-        let mcts = Mcts::with_params(Device::flex(), params);
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         assert!(mcts.optim.to_record().is_empty());
         let mut replay_buffer = ReplayBuffer::new(256);
 
@@ -2378,7 +2375,7 @@ mod tests {
             num_rollouts_per_state: 4,
             ..MctsParams::for_testing()
         };
-        let mcts = Mcts::with_params(Device::flex(), params);
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
 
         let (_trained, stats) = train_one_epoch(mcts, &state, &mut replay_buffer);
@@ -2411,7 +2408,7 @@ mod tests {
         };
         let mut white_buf = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
         let (_, white_stats) = train_one_epoch(
-            Mcts::with_params(Device::flex(), params.clone()),
+            Mcts::with_params(ComputeDevice::Cpu, params.clone()),
             &white_win_state,
             &mut white_buf,
         );
@@ -2425,7 +2422,7 @@ mod tests {
         let draw_state = forced_cycle_state();
         let mut draw_buf = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
         let (_, draw_stats) = train_one_epoch(
-            Mcts::with_params(Device::flex(), params),
+            Mcts::with_params(ComputeDevice::Cpu, params),
             &draw_state,
             &mut draw_buf,
         );
@@ -2452,7 +2449,7 @@ mod tests {
             num_rollouts_per_state: 4,
             ..MctsParams::for_testing()
         };
-        let mcts = Mcts::with_params(Device::flex(), params);
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         let game1 = mcts.search().get_examples(&state);
         let game2 = mcts.search().get_examples(&state);
         assert_eq!(game1.examples.len(), 2);
@@ -2499,7 +2496,7 @@ mod tests {
             num_rollouts_per_state: 4,
             ..MctsParams::for_testing()
         };
-        let mcts = Mcts::with_params(Device::flex(), params);
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         let (before_v, _) = mcts.search().value_and_policy(&state);
         let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
 
@@ -2545,7 +2542,7 @@ mod tests {
             training_steps_per_epoch: 1,
             ..MctsParams::for_testing()
         };
-        let mcts = Mcts::with_params(Device::flex(), params);
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         let mut replay_buffer = ReplayBuffer::new(256);
 
         let trainer_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2616,9 +2613,8 @@ mod tests {
             board: presets::mini(),
             player: Player::White,
         };
-        let device = Device::flex();
-        let mcts1 = Mcts::new(device.clone());
-        let mut mcts2 = Mcts::new(device);
+        let mcts1 = Mcts::new(ComputeDevice::Cpu);
+        let mut mcts2 = Mcts::new(ComputeDevice::Cpu);
 
         let (v1, p1) = mcts1.search().value_and_policy(&state);
         let (v2, _) = mcts2.search().value_and_policy(&state);
@@ -2643,13 +2639,12 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let device = Device::flex();
         let params = MctsParams {
             num_games_per_epoch: 2,
             num_rollouts_per_state: 4,
             ..MctsParams::for_testing()
         };
-        let mcts = Mcts::with_params(device.clone(), params);
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         let mut replay_buffer = ReplayBuffer::new(256);
 
         let search_guard = TempFileGuard::new_bpk("mcts_search_save_load_after_train");
@@ -2663,7 +2658,7 @@ mod tests {
 
         let (v_trained, p_trained) = trained.search().value_and_policy(&state);
         for saved in [&guard, &search_guard] {
-            let mut loaded = Mcts::<2, 2>::new(device.clone());
+            let mut loaded = Mcts::<2, 2>::new(ComputeDevice::Cpu);
             loaded.load_vars(saved);
             let (v_loaded, p_loaded) = loaded.search().value_and_policy(&state);
             assert_eq!(v_trained, v_loaded);
@@ -2702,8 +2697,7 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let device = Device::flex();
-        let mcts1 = Mcts::<2, 2>::new(device.clone());
+        let mcts1 = Mcts::<2, 2>::new(ComputeDevice::Cpu);
         let (v1, p1) = mcts1.search().value_and_policy(&state);
 
         let base_bpk = TempFileGuard::new_bpk("checkpoint_round_trip");
@@ -2712,7 +2706,7 @@ mod tests {
         for (base, epoch) in [(base_bpk.as_ref(), 5), (base_no_ext.as_path(), 10)] {
             let ckpt = checkpoint_path(base, epoch);
             let on_disk = TempFileGuard(ckpt.with_extension("bpk"));
-            let mut mcts2 = Mcts::<2, 2>::new(device.clone());
+            let mut mcts2 = Mcts::<2, 2>::new(ComputeDevice::Cpu);
             assert_ne!(mcts2.search().value_and_policy(&state).0, v1);
 
             mcts1.save_vars(&ckpt);
@@ -2789,7 +2783,7 @@ mod tests {
             },
         ];
 
-        let mcts = Mcts::<2, 4>::new(Device::flex());
+        let mcts = Mcts::<2, 4>::new(ComputeDevice::Cpu);
         let example_refs: Vec<_> = examples.iter().collect();
         let (boards, _, target_ps) = mcts.examples_to_training_data(&example_refs);
 
@@ -2842,7 +2836,7 @@ mod tests {
         };
         let child_state = state.make_move(white_move);
 
-        let mcts = Mcts::<1, 3>::new(Device::flex());
+        let mcts = Mcts::<1, 3>::new(ComputeDevice::Cpu);
         let search = mcts.search();
         let (v0, _) = search.value_and_policy(&state);
         let (v1, _) = search.value_and_policy(&child_state);
@@ -2901,7 +2895,7 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let mcts = Mcts::<2, 2>::new(Device::flex());
+        let mcts = Mcts::<2, 2>::new(ComputeDevice::Cpu);
         let search = mcts.search();
         let mut visited = FxHashSet::default();
         let mut root = search.create_node(&state, &visited);
@@ -3138,7 +3132,7 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let white_mcts = Mcts::with_params(Device::flex(), params.clone());
+        let white_mcts = Mcts::with_params(ComputeDevice::Cpu, params.clone());
         let white_search = white_mcts.search();
         for model_player in [Player::White, Player::Black] {
             assert_eq!(
@@ -3154,7 +3148,7 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let black_mcts = Mcts::with_params(Device::flex(), params.clone());
+        let black_mcts = Mcts::with_params(ComputeDevice::Cpu, params.clone());
         let black_search = black_mcts.search();
         for model_player in [Player::White, Player::Black] {
             assert_eq!(
@@ -3164,7 +3158,7 @@ mod tests {
         }
 
         let draw_state = forced_cycle_state();
-        let draw_mcts = Mcts::with_params(Device::flex(), params);
+        let draw_mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         let draw_search = draw_mcts.search();
         for model_player in [Player::White, Player::Black] {
             assert_eq!(
@@ -3189,7 +3183,7 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let white_mcts = Mcts::with_params(Device::flex(), params.clone());
+        let white_mcts = Mcts::with_params(ComputeDevice::Cpu, params.clone());
         assert_eq!(
             white_mcts.search().eval_vs_random(&white_win, 6),
             EvalStats {
@@ -3199,7 +3193,7 @@ mod tests {
             }
         );
 
-        let draw_mcts = Mcts::with_params(Device::flex(), params);
+        let draw_mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         assert_eq!(
             draw_mcts.search().eval_vs_random(&forced_cycle_state(), 4),
             EvalStats {
@@ -3217,7 +3211,7 @@ mod tests {
             player: Player::White,
         };
         let choice_mcts = Mcts::with_params(
-            Device::flex(),
+            ComputeDevice::Cpu,
             MctsParams {
                 num_rollouts_per_state: 20,
                 ..MctsParams::for_testing()
@@ -3294,8 +3288,8 @@ mod tests {
                 num_rollouts_per_state: 4,
                 ..MctsParams::for_testing()
             };
-            let mcts_a = Mcts::with_params(Device::flex(), params.clone());
-            let mcts_b = Mcts::with_params(Device::flex(), params);
+            let mcts_a = Mcts::with_params(ComputeDevice::Cpu, params.clone());
+            let mcts_b = Mcts::with_params(ComputeDevice::Cpu, params);
             let openings = vec![state; num_openings];
             let stats = eval_match(&mcts_a.search(), &mcts_b.search(), &openings);
             assert_eq!(
@@ -3402,8 +3396,8 @@ mod tests {
             player: Player::White,
         };
         let device = Device::flex();
-        let mcts_a = Mcts::<3, 3>::new(device.clone());
-        let mcts_b = Mcts::<3, 3>::new(device.clone());
+        let mcts_a = Mcts::<3, 3>::new(ComputeDevice::Cpu);
+        let mcts_b = Mcts::<3, 3>::new(ComputeDevice::Cpu);
         let (va, pa) = mcts_a.search().value_and_policy(&state);
         let (vb, pb) = mcts_b.search().value_and_policy(&state);
         assert_ne!(va, vb);
@@ -3485,7 +3479,7 @@ mod tests {
         // Round-trip custom architectures (including 0 res blocks and extensionless path).
         for (config, use_no_ext) in [(zero_block_config, false), (custom_config, true)] {
             let mcts = Mcts::<3, 3>::with_params(
-                device.clone(),
+                ComputeDevice::Cpu,
                 MctsParams {
                     nn_config: config,
                     ..MctsParams::for_testing()
@@ -3516,7 +3510,7 @@ mod tests {
 
             // Mcts::try_load_vars succeeds for matching config and fails closed on mismatch.
             let mut matching_mcts = Mcts::<3, 3>::with_params(
-                device.clone(),
+                ComputeDevice::Cpu,
                 MctsParams {
                     nn_config: config,
                     ..MctsParams::for_testing()
@@ -3528,7 +3522,7 @@ mod tests {
                 (v_orig, p_orig)
             );
 
-            let mut default_mcts = Mcts::<3, 3>::new(device.clone());
+            let mut default_mcts = Mcts::<3, 3>::new(ComputeDevice::Cpu);
             let mismatch_err = default_mcts.try_load_vars(&save_path).unwrap_err();
             assert!(
                 mismatch_err.contains("does not match model config"),
@@ -3537,7 +3531,7 @@ mod tests {
         }
 
         // Pre-metadata BurnpackStore checkpoint (no fairy.* keys) loads via default 3x32 fallback.
-        let default_mcts = Mcts::<3, 3>::new(device.clone());
+        let default_mcts = Mcts::<3, 3>::new(ComputeDevice::Cpu);
         let (v_def, p_def) = default_mcts.search().value_and_policy(&state);
         let raw_default_guard = TempFileGuard::new_bpk("pre_metadata_default");
         save_raw_model(&default_mcts.model.valid(), &raw_default_guard);
@@ -3661,7 +3655,7 @@ mod tests {
         let num_moves = moves_idx.len();
 
         // Model A: pre-metadata raw 3x32 BurnpackStore checkpoint.
-        let mcts_a = Mcts::<3, 3>::new(device.clone());
+        let mcts_a = Mcts::<3, 3>::new(ComputeDevice::Cpu);
         let guard_a = TempFileGuard::new_bpk("mixed_match_a");
         save_raw_model(&mcts_a.model.valid(), &guard_a);
 
@@ -3674,7 +3668,7 @@ mod tests {
             policy_head_num_filters: nz(4),
         };
         let mcts_b = Mcts::<3, 3>::with_params(
-            device.clone(),
+            ComputeDevice::Cpu,
             MctsParams {
                 nn_config: config_b,
                 ..MctsParams::for_testing()
@@ -3718,13 +3712,12 @@ mod tests {
             (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
             (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
         ]);
-        let device = Device::flex();
-
         // Pre-metadata 3x32 checkpoint loads via default fallback.
-        let default_mcts = Mcts::<3, 3>::new(device.clone());
+        let default_mcts = Mcts::<3, 3>::new(ComputeDevice::Cpu);
         let pre_meta_guard = TempFileGuard::new_bpk("nn_player_pre_meta");
         save_raw_model(&default_mcts.model.valid(), &pre_meta_guard);
-        let pre_meta_player = NnPlayer::<3, 3>::load(&pre_meta_guard, nz(4), 1.0).unwrap();
+        let pre_meta_player =
+            NnPlayer::<3, 3>::load(&pre_meta_guard, nz(4), 1.0, ComputeDevice::Cpu).unwrap();
         assert_eq!(pre_meta_player.config(), NNConfig::DEFAULT);
         let mut game = GameState::new(board.clone(), Player::White);
         let mv = pre_meta_player.select_move(&mut game).unwrap();
@@ -3739,7 +3732,7 @@ mod tests {
             policy_head_num_filters: nz(4),
         };
         let custom_mcts = Mcts::<3, 3>::with_params(
-            device,
+            ComputeDevice::Cpu,
             MctsParams {
                 nn_config: custom_config,
                 ..MctsParams::for_testing()
@@ -3750,23 +3743,26 @@ mod tests {
         let custom_no_ext = custom_guard.0.with_extension("");
 
         let mut expected_game = GameState::new(board.clone(), Player::White);
-        let p_with_ext = NnPlayer::<3, 3>::load(&custom_guard, nz(5), 0.75).unwrap();
+        let p_with_ext =
+            NnPlayer::<3, 3>::load(&custom_guard, nz(5), 0.75, ComputeDevice::Cpu).unwrap();
         assert_eq!(p_with_ext.config(), custom_config);
         let mv_with_ext = p_with_ext.select_move(&mut expected_game).unwrap();
 
-        let p_no_ext = NnPlayer::<3, 3>::load(&custom_no_ext, nz(5), 0.75).unwrap();
+        let p_no_ext =
+            NnPlayer::<3, 3>::load(&custom_no_ext, nz(5), 0.75, ComputeDevice::Cpu).unwrap();
         assert_eq!(p_no_ext.config(), custom_config);
         let mut game_no_ext = GameState::new(board, Player::White);
         assert_eq!(p_no_ext.select_move(&mut game_no_ext), Some(mv_with_ext));
 
         // Missing file returns Err.
         let missing = TempFileGuard::new_bpk("nn_player_missing");
-        assert!(NnPlayer::<3, 3>::load(&missing, nz(4), 1.0).is_err());
+        assert!(NnPlayer::<3, 3>::load(&missing, nz(4), 1.0, ComputeDevice::Cpu).is_err());
 
         // Invalid exploration_factor returns Err.
         for bad_exploration in [-0.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(
-                NnPlayer::<3, 3>::load(&custom_guard, nz(4), bad_exploration).is_err(),
+                NnPlayer::<3, 3>::load(&custom_guard, nz(4), bad_exploration, ComputeDevice::Cpu)
+                    .is_err(),
                 "expected load error for exploration_factor={bad_exploration}"
             );
         }
@@ -3888,5 +3884,101 @@ mod tests {
             Some(GameTermination::Draw(DrawReason::MoveLimit))
         );
         assert_eq!(p_3x3.select_move(&mut depth_game), None);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA runtime"]
+    fn test_cuda_cpu_checkpoint_cross_loading() {
+        let cpu_dev = ComputeDevice::Cpu.to_burn_device();
+        let cuda_dev = ComputeDevice::Cuda(0).to_burn_device();
+        let custom_config = NNConfig {
+            body_num_filters: nz(12),
+            body_num_res_blocks: 1,
+            value_head_num_filters: nz(3),
+            value_head_hidden_layer_size: nz(20),
+            policy_head_num_filters: nz(5),
+        };
+        let moves_idx = all_possible_moves_idx(6, 6);
+        let num_moves = moves_idx.len();
+
+        let boards = [presets::los_alamos(), BoardSquare::<6, 6>::default()];
+        let inputs = [(&boards[0], Player::White), (&boards[1], Player::Black)];
+        let xs_cpu = boards_to_tensor(inputs, &cpu_dev);
+        let xs_cuda = boards_to_tensor(inputs, &cuda_dev);
+
+        // Save a custom-config model on CPU.
+        let cpu_model = PolicyValueNet::new(6, 6, num_moves, custom_config, &cpu_dev);
+        let (cpu_ps, cpu_vs) = cpu_model.forward(xs_cpu.clone());
+        let cpu_ps = cpu_ps.into_data().try_to_vec::<f32>().unwrap();
+        let cpu_vs = cpu_vs.into_data().try_to_vec::<f32>().unwrap();
+
+        let cpu_ckpt = TempFileGuard::new_bpk("cross_load_cpu_to_cuda");
+        save_model(&cpu_model, &cpu_ckpt);
+
+        // Direction 1: CPU -> CUDA via try_load_model, NnPlayer::load, and Mcts::try_load_vars.
+        let cuda_model = try_load_model::<6, 6>(&cpu_ckpt, num_moves, &cuda_dev).unwrap();
+        assert_eq!(cuda_model.config(), custom_config);
+        let (cuda_ps, cuda_vs) = cuda_model.forward(xs_cuda);
+        let cuda_ps = cuda_ps.into_data().try_to_vec::<f32>().unwrap();
+        let cuda_vs = cuda_vs.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(cpu_ps.len(), cuda_ps.len());
+        assert_eq!(cpu_vs.len(), cuda_vs.len());
+        for (i, (a, b)) in cpu_ps.iter().zip(&cuda_ps).enumerate() {
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-4,
+                "CPU->CUDA policy mismatch at {i}: cpu={a}, cuda={b}"
+            );
+        }
+        for (i, (a, b)) in cpu_vs.iter().zip(&cuda_vs).enumerate() {
+            assert!(
+                a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-4,
+                "CPU->CUDA value mismatch at {i}: cpu={a}, cuda={b}"
+            );
+        }
+
+        let cuda_player =
+            NnPlayer::<6, 6>::load(&cpu_ckpt, nz(2), 1.0, ComputeDevice::Cuda(0)).unwrap();
+        assert_eq!(cuda_player.config(), custom_config);
+        let mut game = GameState::new(presets::los_alamos(), Player::White);
+        let nn_move = cuda_player.select_move(&mut game).unwrap();
+        assert_eq!(nn_move.total_visits, 2);
+        assert!(moves::all_legal_moves(game.board(), Player::White).contains(&nn_move.mv));
+
+        let mut cuda_mcts = Mcts::<6, 6>::with_params(
+            ComputeDevice::Cuda(0),
+            MctsParams {
+                nn_config: custom_config,
+                ..MctsParams::for_testing()
+            },
+        );
+        cuda_mcts.try_load_vars(&cpu_ckpt).unwrap();
+
+        // Direction 2: CUDA -> CPU.
+        let cuda_ckpt = TempFileGuard::new_bpk("cross_load_cuda_to_cpu");
+        save_model(&cuda_model, &cuda_ckpt);
+
+        let reloaded_cpu = try_load_model::<6, 6>(&cuda_ckpt, num_moves, &cpu_dev).unwrap();
+        assert_eq!(reloaded_cpu.config(), custom_config);
+        let (reloaded_ps, reloaded_vs) = reloaded_cpu.forward(xs_cpu);
+        let reloaded_ps = reloaded_ps.into_data().try_to_vec::<f32>().unwrap();
+        let reloaded_vs = reloaded_vs.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(cpu_ps.len(), reloaded_ps.len());
+        assert_eq!(cpu_vs.len(), reloaded_vs.len());
+        for (i, (a, b)) in cpu_ps.iter().zip(&reloaded_ps).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5,
+                "CUDA->CPU policy mismatch at {i}: orig={a}, reloaded={b}"
+            );
+        }
+        for (i, (a, b)) in cpu_vs.iter().zip(&reloaded_vs).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-5,
+                "CUDA->CPU value mismatch at {i}: orig={a}, reloaded={b}"
+            );
+        }
+
+        let cpu_player =
+            NnPlayer::<6, 6>::load(&cuda_ckpt, nz(2), 1.0, ComputeDevice::Cpu).unwrap();
+        assert_eq!(cpu_player.config(), custom_config);
     }
 }
