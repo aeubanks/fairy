@@ -4,7 +4,6 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) const DEFAULT_FLUSH_TIMEOUT: Duration = Duration::from_micros(500);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -120,7 +119,6 @@ pub(crate) struct BatchQueue<Req, Resp> {
 }
 
 impl<Req, Resp> BatchQueue<Req, Resp> {
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn channel(
         num_models: usize,
         num_workers: usize,
@@ -195,17 +193,17 @@ impl<Req, Resp> Drop for BatchGuard<'_, Req, Resp> {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) struct BatchServer<Req, Resp> {
     queue: Arc<BatchQueue<Req, Resp>>,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 impl<Req, Resp> BatchServer<Req, Resp> {
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn close(&self) {
         self.queue.close();
     }
 
+    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn worker_panicked(&self) -> bool {
         self.queue
             .state

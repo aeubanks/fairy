@@ -516,6 +516,17 @@ enum Command {
             help = "Compute device (cpu, flex, cuda, cuda:<N>)"
         )]
         device: ComputeDevice,
+        #[arg(
+            long,
+            default_value_t = nn_ai::DEFAULT_INFERENCE_BATCH_SIZE,
+            help = "Max batch size for GPU leaf inference"
+        )]
+        inference_batch_size: NonZeroUsize,
+        #[arg(
+            long,
+            help = "Number of concurrent game workers [default: CPU cores on cpu, 2*inference-batch-size on cuda]"
+        )]
+        num_workers: Option<NonZeroUsize>,
     },
     Play(PlayArgs),
 }
@@ -592,16 +603,20 @@ fn main() -> std::io::Result<()> {
             opening_plies,
             seed,
             device,
-        } => nn_ai::play_match(
-            model_a,
-            model_b,
+            inference_batch_size,
+            num_workers,
+        } => nn_ai::play_match(nn_ai::MatchConfig {
+            model_a_path: model_a,
+            model_b_path: model_b,
             num_games,
-            num_rollouts_per_state.get(),
+            num_rollouts_per_state,
             exploration_factor,
             opening_plies,
             seed,
             device,
-        ),
+            inference_batch_size,
+            num_workers,
+        }),
         Play(args) => play_game(args)?,
     }
 
@@ -631,6 +646,8 @@ mod tests {
             opening_plies,
             seed,
             device,
+            inference_batch_size,
+            num_workers,
         } = parse(&[]).unwrap().command
         else {
             panic!("expected NnMatch command");
@@ -643,6 +660,8 @@ mod tests {
         assert_eq!(opening_plies, 4);
         assert_eq!(seed, None);
         assert_eq!(device, ComputeDevice::Cpu);
+        assert_eq!(inference_batch_size, nn_ai::DEFAULT_INFERENCE_BATCH_SIZE);
+        assert_eq!(num_workers, None);
 
         let Command::NnMatch {
             num_games,
@@ -651,6 +670,8 @@ mod tests {
             opening_plies,
             seed,
             device,
+            inference_batch_size,
+            num_workers,
             ..
         } = parse(&[
             "--num-games",
@@ -665,6 +686,10 @@ mod tests {
             "99",
             "--device",
             "cuda:2",
+            "--inference-batch-size",
+            "64",
+            "--num-workers",
+            "16",
         ])
         .unwrap()
         .command
@@ -677,6 +702,8 @@ mod tests {
         assert_eq!(opening_plies, 0);
         assert_eq!(seed, Some(99));
         assert_eq!(device, ComputeDevice::Cuda(2));
+        assert_eq!(inference_batch_size.get(), 64);
+        assert_eq!(num_workers.map(NonZeroUsize::get), Some(16));
 
         for invalid in [
             &["--num-games", "0"][..],
@@ -690,6 +717,10 @@ mod tests {
             &["--device", "cuda:-1"],
             &["--device", "cuda:+0"],
             &["--device", "gpu"],
+            &["--inference-batch-size", "0"],
+            &["--inference-batch-size=-1"],
+            &["--num-workers", "0"],
+            &["--num-workers=-1"],
         ] {
             assert!(parse(invalid).is_err(), "expected failure for {invalid:?}");
         }

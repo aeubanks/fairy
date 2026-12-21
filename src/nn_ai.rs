@@ -1,4 +1,4 @@
-use crate::batch_eval::{BatchWorker, Stopped};
+use crate::batch_eval::{BatchQueue, BatchWorker, Stopped, DEFAULT_FLUSH_TIMEOUT};
 use crate::board::{presets, Board, BoardSquare, Move};
 use crate::coord::Coord;
 use crate::moves;
@@ -508,6 +508,7 @@ const TEMPERATURE_DROP_PLY: usize = 12;
 const CHECKPOINT_INTERVAL_EPOCHS: usize = 5;
 const EVAL_INTERVAL_EPOCHS: usize = 10;
 const EVAL_GAMES: usize = 20;
+pub const DEFAULT_INFERENCE_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 
 fn resolve_burnpack_path(path: &Path) -> PathBuf {
     if path.extension().is_some() {
@@ -731,7 +732,6 @@ enum LeafEvaluator<'a, const W: usize, const H: usize> {
         model: &'a PolicyValueNet,
         device: &'a Device,
     },
-    #[cfg_attr(not(test), expect(dead_code))]
     Batched {
         worker: &'a BatchWorker<BoardState<W, H>, EvalOutput>,
         model_id: usize,
@@ -758,7 +758,6 @@ impl<'a, const W: usize, const H: usize> MctsSearch<'a, W, H> {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     fn batched(
         config: SearchConfig<'a>,
         worker: &'a BatchWorker<BoardState<W, H>, EvalOutput>,
@@ -988,10 +987,128 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum EvalExecution {
+    Direct {
+        num_workers: Option<NonZeroUsize>,
+    },
+    Batched {
+        inference_batch_size: NonZeroUsize,
+        num_workers: NonZeroUsize,
+    },
+}
+
+impl EvalExecution {
+    fn for_device(
+        compute_device: ComputeDevice,
+        inference_batch_size: NonZeroUsize,
+        num_workers: Option<NonZeroUsize>,
+    ) -> Self {
+        match compute_device {
+            ComputeDevice::Cpu => Self::Direct { num_workers },
+            ComputeDevice::Cuda(_) => Self::Batched {
+                inference_batch_size,
+                num_workers: num_workers.unwrap_or_else(|| {
+                    NonZeroUsize::new(inference_batch_size.get().saturating_mul(2))
+                        .expect("non-zero batch size * 2 is non-zero")
+                }),
+            },
+        }
+    }
+}
+
+fn eval_batch_on_device<const W: usize, const H: usize>(
+    model: &PolicyValueNet,
+    device: &Device,
+    states: &[BoardState<W, H>],
+) -> Vec<EvalOutput> {
+    let xs = boards_to_tensor(states.iter().map(|s| (&s.board, s.player)), device);
+    let (pt, vt) = model.forward(xs);
+    let [v_batch] = vt.dims();
+    let [p_batch, num_moves] = pt.dims();
+    assert_eq!(v_batch, states.len());
+    assert_eq!(p_batch, states.len());
+    let values = vt.into_data().try_to_vec::<f32>().unwrap();
+    let logits = pt.into_data().try_to_vec::<f32>().unwrap();
+    values
+        .into_iter()
+        .zip(logits.chunks_exact(num_moves))
+        .map(|(value, row)| EvalOutput {
+            value,
+            policy_logits: row.to_vec(),
+        })
+        .collect()
+}
+
+fn run_batched_games<const W: usize, const H: usize, T: Send>(
+    models: &[&PolicyValueNet],
+    device: &Device,
+    num_games: usize,
+    inference_batch_size: NonZeroUsize,
+    num_workers: NonZeroUsize,
+    run_game: impl Fn(usize, &BatchWorker<BoardState<W, H>, EvalOutput>) -> Result<T, Stopped> + Sync,
+) -> Vec<T> {
+    assert!(!models.is_empty(), "models must not be empty");
+    assert!(num_games > 0, "num_games must be positive");
+    let worker_count = num_workers.get().min(num_games);
+    let (mut server, workers) = BatchQueue::channel(
+        models.len(),
+        worker_count,
+        inference_batch_size.get(),
+        DEFAULT_FLUSH_TIMEOUT,
+    );
+    let next_game = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = workers
+            .into_iter()
+            .map(|worker| {
+                let next_game = &next_game;
+                let run_game = &run_game;
+                s.spawn(move || {
+                    let mut games = Vec::new();
+                    loop {
+                        let g = next_game.fetch_add(1, Ordering::Relaxed);
+                        if g >= num_games {
+                            break;
+                        }
+                        match run_game(g, &worker) {
+                            Ok(res) => games.push(res),
+                            Err(Stopped) => break,
+                        }
+                    }
+                    games
+                })
+            })
+            .collect();
+
+        server.serve_all(|model_id, reqs| eval_batch_on_device(models[model_id], device, reqs));
+        drop(server);
+
+        let mut all_games = Vec::with_capacity(num_games);
+        let mut first_panic = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(games) => all_games.extend(games),
+                Err(payload) => {
+                    if first_panic.is_none() {
+                        first_panic = Some(payload);
+                    }
+                }
+            }
+        }
+        if let Some(payload) = first_panic {
+            std::panic::resume_unwind(payload);
+        }
+        assert_eq!(all_games.len(), num_games);
+        all_games
+    })
+}
+
 fn eval_vs_random<const W: usize, const H: usize>(
     config: SearchConfig<'_>,
     model: &PolicyValueNet,
     device: &Device,
+    exec: EvalExecution,
     starting_state: &BoardState<W, H>,
     num_games: usize,
 ) -> EvalStats {
@@ -999,21 +1116,37 @@ fn eval_vs_random<const W: usize, const H: usize>(
         num_games > 0 && num_games.is_multiple_of(2),
         "eval num_games must be positive and even: {num_games}"
     );
-    let results = run_parallel_games(num_games, |g| {
-        let model_player = if g.is_multiple_of(2) {
-            Player::White
-        } else {
-            Player::Black
+    let play_one =
+        |g: usize, search: &MctsSearch<'_, W, H>| -> Result<(Player, GameOutcome), Stopped> {
+            let model_player = if g.is_multiple_of(2) {
+                Player::White
+            } else {
+                Player::Black
+            };
+            let mut rng = thread_rng();
+            let outcome = search.play_vs_random(starting_state, model_player, &mut rng)?;
+            Ok((model_player, outcome))
         };
-        let search = MctsSearch::direct(config, model, device);
-        let mut rng = thread_rng();
-        (
-            model_player,
-            search
-                .play_vs_random(starting_state, model_player, &mut rng)
-                .expect("Direct evaluator cannot stop"),
-        )
-    });
+    let results = match exec {
+        EvalExecution::Direct { num_workers } => run_parallel_games(num_games, num_workers, |g| {
+            let search = MctsSearch::direct(config, model, device);
+            play_one(g, &search).expect("Direct evaluator cannot stop")
+        }),
+        EvalExecution::Batched {
+            inference_batch_size,
+            num_workers,
+        } => run_batched_games(
+            &[model],
+            device,
+            num_games,
+            inference_batch_size,
+            num_workers,
+            |g, worker| {
+                let search = MctsSearch::batched(config, worker, 0);
+                play_one(g, &search)
+            },
+        ),
+    };
     let mut stats = EvalStats::default();
     for (model_player, outcome) in results {
         stats.record(outcome, model_player);
@@ -1090,22 +1223,46 @@ fn eval_match<const W: usize, const H: usize>(
     model_a: &PolicyValueNet,
     model_b: &PolicyValueNet,
     device: &Device,
+    exec: EvalExecution,
     openings: &[BoardState<W, H>],
 ) -> MatchStats {
     assert!(!openings.is_empty(), "openings must not be empty");
-    let results = run_parallel_games(openings.len() * 2, |g| {
+    let play_one = |g: usize,
+                    search_a: &MctsSearch<'_, W, H>,
+                    search_b: &MctsSearch<'_, W, H>|
+     -> Result<(Player, GameOutcome, usize), Stopped> {
         let opening = &openings[g / 2];
-        let search_a = MctsSearch::direct(config, model_a, device);
-        let search_b = MctsSearch::direct(config, model_b, device);
         let (model_a_player, white, black) = if g.is_multiple_of(2) {
-            (Player::White, &search_a, &search_b)
+            (Player::White, search_a, search_b)
         } else {
-            (Player::Black, &search_b, &search_a)
+            (Player::Black, search_b, search_a)
         };
-        let (outcome, plies) =
-            play_match_game(white, black, opening).expect("Direct evaluator cannot stop");
-        (model_a_player, outcome, plies)
-    });
+        let (outcome, plies) = play_match_game(white, black, opening)?;
+        Ok((model_a_player, outcome, plies))
+    };
+    let num_games = openings.len() * 2;
+    let results = match exec {
+        EvalExecution::Direct { num_workers } => run_parallel_games(num_games, num_workers, |g| {
+            let search_a = MctsSearch::direct(config, model_a, device);
+            let search_b = MctsSearch::direct(config, model_b, device);
+            play_one(g, &search_a, &search_b).expect("Direct evaluator cannot stop")
+        }),
+        EvalExecution::Batched {
+            inference_batch_size,
+            num_workers,
+        } => run_batched_games(
+            &[model_a, model_b],
+            device,
+            num_games,
+            inference_batch_size,
+            num_workers,
+            |g, worker| {
+                let search_a = MctsSearch::batched(config, worker, 0);
+                let search_b = MctsSearch::batched(config, worker, 1);
+                play_one(g, &search_a, &search_b)
+            },
+        ),
+    };
     let mut stats = MatchStats::default();
     for (model_a_player, outcome, plies) in results {
         stats.record(outcome, model_a_player, plies);
@@ -1113,11 +1270,19 @@ fn eval_match<const W: usize, const H: usize>(
     stats
 }
 
-fn run_parallel_games<T: Send>(num_games: usize, run_game: impl Fn(usize) -> T + Sync) -> Vec<T> {
+fn run_parallel_games<T: Send>(
+    num_games: usize,
+    num_workers: Option<NonZeroUsize>,
+    run_game: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
     assert!(num_games > 0, "num_games must be positive");
-    let num_threads = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
+    let num_threads = num_workers
+        .map(NonZeroUsize::get)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(1)
+        })
         .min(num_games);
     let next_game = AtomicUsize::new(0);
     let run_worker = || {
@@ -1692,6 +1857,7 @@ pub fn train_ai(
     }
     let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
     let mut run_summary = TrainingRunSummary::default();
+    let eval_exec = EvalExecution::for_device(compute_device, DEFAULT_INFERENCE_BATCH_SIZE, None);
     let train_timer = Timer::new();
     let mut epoch_timer = Timer::new();
     mcts = mcts.train_epochs(
@@ -1741,7 +1907,8 @@ pub fn train_ai(
             info!("epoch {epoch} took {elapsed:?}");
 
             if epoch.is_multiple_of(EVAL_INTERVAL_EPOCHS) {
-                let eval = eval_vs_random(search_config, model, device, &state, EVAL_GAMES);
+                let eval =
+                    eval_vs_random(search_config, model, device, eval_exec, &state, EVAL_GAMES);
                 info!(
                     "eval vs random ({} games): W={} D={} L={} score={:.3}",
                     eval.games(),
@@ -1817,33 +1984,64 @@ pub fn train_ai(
     }
 }
 
-pub fn play_match(
-    model_a_path: PathBuf,
-    model_b_path: PathBuf,
-    num_games: usize,
-    num_rollouts_per_state: usize,
-    exploration_factor: f32,
-    opening_plies: usize,
-    seed: Option<u64>,
-    compute_device: ComputeDevice,
-) {
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchConfig {
+    pub model_a_path: PathBuf,
+    pub model_b_path: PathBuf,
+    pub num_games: usize,
+    pub num_rollouts_per_state: NonZeroUsize,
+    pub exploration_factor: f32,
+    pub opening_plies: usize,
+    pub seed: Option<u64>,
+    pub device: ComputeDevice,
+    pub inference_batch_size: NonZeroUsize,
+    pub num_workers: Option<NonZeroUsize>,
+}
+
+pub fn play_match(config: MatchConfig) {
     assert!(
-        num_games > 0 && num_games.is_multiple_of(2),
-        "num_games must be positive and even: {num_games}"
+        config.num_games > 0 && config.num_games.is_multiple_of(2),
+        "num_games must be positive and even: {}",
+        config.num_games
     );
     assert!(
-        num_rollouts_per_state > 0,
-        "num_rollouts_per_state must be positive"
-    );
-    assert!(
-        exploration_factor.is_finite() && exploration_factor >= 0.0,
-        "exploration_factor must be finite and >= 0.0: {exploration_factor}"
+        config.exploration_factor.is_finite() && config.exploration_factor >= 0.0,
+        "exploration_factor must be finite and >= 0.0: {}",
+        config.exploration_factor
     );
 
-    let seed = seed.unwrap_or_else(|| thread_rng().gen());
-    info!(
-        "match device={compute_device}, seed={seed}, games={num_games}, rollouts={num_rollouts_per_state}, exploration={exploration_factor}, opening_plies={opening_plies}"
+    let seed = config.seed.unwrap_or_else(|| thread_rng().gen());
+    let exec = EvalExecution::for_device(
+        config.device,
+        config.inference_batch_size,
+        config.num_workers,
     );
+    match exec {
+        EvalExecution::Direct { num_workers } => info!(
+            "match device={}, seed={seed}, games={}, rollouts={}, exploration={}, opening_plies={}, workers={}",
+            config.device,
+            config.num_games,
+            config.num_rollouts_per_state,
+            config.exploration_factor,
+            config.opening_plies,
+            num_workers
+                .map(|w| w.to_string())
+                .unwrap_or_else(|| "auto".to_string()),
+        ),
+        EvalExecution::Batched {
+            inference_batch_size,
+            num_workers,
+        } => info!(
+            "match device={}, seed={seed}, games={}, rollouts={}, exploration={}, opening_plies={}, inference_batch_size={}, workers={}",
+            config.device,
+            config.num_games,
+            config.num_rollouts_per_state,
+            config.exploration_factor,
+            config.opening_plies,
+            inference_batch_size,
+            num_workers.get().min(config.num_games),
+        ),
+    }
 
     let starting_state = BoardState {
         board: presets::los_alamos(),
@@ -1852,26 +2050,31 @@ pub fn play_match(
     let all_possible_moves_idx =
         all_possible_moves_idx(starting_state.board.width(), starting_state.board.height());
     let num_moves = all_possible_moves_idx.len();
-    let device = compute_device.to_burn_device();
+    let device = config.device.to_burn_device();
 
-    info!("loading model A from {:?}", model_a_path);
-    let model_a = load_model::<6, 6>(&model_a_path, num_moves, &device);
+    info!("loading model A from {:?}", config.model_a_path);
+    let model_a = load_model::<6, 6>(&config.model_a_path, num_moves, &device);
     info!("model A config: {:?}", model_a.config());
-    info!("loading model B from {:?}", model_b_path);
-    let model_b = load_model::<6, 6>(&model_b_path, num_moves, &device);
+    info!("loading model B from {:?}", config.model_b_path);
+    let model_b = load_model::<6, 6>(&config.model_b_path, num_moves, &device);
     info!("model B config: {:?}", model_b.config());
 
     let search_config = SearchConfig {
         all_possible_moves_idx: &all_possible_moves_idx,
-        exploration_factor,
-        num_rollouts_per_state,
+        exploration_factor: config.exploration_factor,
+        num_rollouts_per_state: config.num_rollouts_per_state.get(),
     };
 
     let mut rng = StdRng::seed_from_u64(seed);
-    let openings = generate_openings(&starting_state, num_games / 2, opening_plies, &mut rng);
+    let openings = generate_openings(
+        &starting_state,
+        config.num_games / 2,
+        config.opening_plies,
+        &mut rng,
+    );
 
     let timer = Timer::new();
-    let stats = eval_match(search_config, &model_a, &model_b, &device, &openings);
+    let stats = eval_match(search_config, &model_a, &model_b, &device, exec, &openings);
     let elapsed = timer.elapsed();
 
     let overall = stats.overall();
@@ -1881,8 +2084,8 @@ pub fn play_match(
         None if score >= 1.0 => "+inf".to_string(),
         None => "-inf".to_string(),
     };
-    println!("Model A: {}", model_a_path.display());
-    println!("Model B: {}", model_b_path.display());
+    println!("Model A: {}", config.model_a_path.display());
+    println!("Model B: {}", config.model_b_path.display());
     println!(
         "Result (A vs B, {} games): W={} D={} L={} score={:.3} elo={}",
         stats.games(),
@@ -3301,6 +3504,7 @@ mod tests {
                 white_mcts.search_config(),
                 &white_mcts.model.valid(),
                 &white_mcts.device,
+                EvalExecution::Direct { num_workers: None },
                 &white_win,
                 6,
             ),
@@ -3317,6 +3521,9 @@ mod tests {
                 draw_mcts.search_config(),
                 &draw_mcts.model.valid(),
                 &draw_mcts.device,
+                EvalExecution::Direct {
+                    num_workers: Some(nz(2)),
+                },
                 &forced_cycle_state(),
                 4,
             ),
@@ -3345,6 +3552,7 @@ mod tests {
             choice_mcts.search_config(),
             &choice_mcts.model.valid(),
             &choice_mcts.device,
+            EvalExecution::Direct { num_workers: None },
             &choice_state,
             4,
         );
@@ -3426,6 +3634,7 @@ mod tests {
                 &mcts_a.model.valid(),
                 &mcts_b.model.valid(),
                 &mcts_a.device,
+                EvalExecution::Direct { num_workers: None },
                 &openings,
             );
             assert_eq!(
@@ -3560,7 +3769,14 @@ mod tests {
         assert_eq!(search_b.value_and_policy(&state), Ok((vb, pb)));
 
         let openings = generate_openings(&state, 2, 2, &mut StdRng::seed_from_u64(5));
-        let stats = eval_match(search_config, &loaded_a, &loaded_b, &device, &openings);
+        let stats = eval_match(
+            search_config,
+            &loaded_a,
+            &loaded_b,
+            &device,
+            EvalExecution::Direct { num_workers: None },
+            &openings,
+        );
         assert_eq!(stats.games(), 4);
         assert_eq!(stats.as_white.games(), 2);
         assert_eq!(stats.as_black.games(), 2);
@@ -3819,7 +4035,14 @@ mod tests {
         };
 
         let openings = generate_openings(&state, 2, 2, &mut StdRng::seed_from_u64(17));
-        let stats = eval_match(search_config, &loaded_a, &loaded_b, &device, &openings);
+        let stats = eval_match(
+            search_config,
+            &loaded_a,
+            &loaded_b,
+            &device,
+            EvalExecution::Direct { num_workers: None },
+            &openings,
+        );
         assert_eq!(stats.games(), 4);
         assert_eq!(stats.as_white.games(), 2);
         assert_eq!(stats.as_black.games(), 2);
@@ -4103,33 +4326,8 @@ mod tests {
         assert_eq!(cpu_player.config(), custom_config);
     }
 
-    fn eval_batch_on_device<const W: usize, const H: usize>(
-        model: &PolicyValueNet,
-        device: &Device,
-        states: &[BoardState<W, H>],
-    ) -> Vec<EvalOutput> {
-        let xs = boards_to_tensor(states.iter().map(|s| (&s.board, s.player)), device);
-        let (pt, vt) = model.forward(xs);
-        let [v_batch] = vt.dims();
-        let [p_batch, num_moves] = pt.dims();
-        assert_eq!(v_batch, states.len());
-        assert_eq!(p_batch, states.len());
-        let values = vt.into_data().try_to_vec::<f32>().unwrap();
-        let logits = pt.into_data().try_to_vec::<f32>().unwrap();
-        values
-            .into_iter()
-            .zip(logits.chunks_exact(num_moves))
-            .map(|(value, row)| EvalOutput {
-                value,
-                policy_logits: row.to_vec(),
-            })
-            .collect()
-    }
-
     #[test]
     fn test_mcts_search_batched_matches_direct() {
-        use crate::batch_eval::{BatchQueue, DEFAULT_FLUSH_TIMEOUT};
-
         let device = Device::flex();
         let moves_idx = all_possible_moves_idx(3, 3);
         let num_moves = moves_idx.len();
@@ -4239,8 +4437,6 @@ mod tests {
 
     #[test]
     fn test_mcts_search_stopped_propagates_and_restores_visited() {
-        use crate::batch_eval::{BatchQueue, DEFAULT_FLUSH_TIMEOUT};
-
         let device = Device::flex();
         let moves_idx = all_possible_moves_idx(3, 3);
         let num_moves = moves_idx.len();
@@ -4309,5 +4505,332 @@ mod tests {
             server.close();
             handle.join().unwrap();
         });
+    }
+
+    fn tiny_nn_config(filters: usize, res_blocks: usize) -> NNConfig {
+        NNConfig {
+            body_num_filters: nz(filters),
+            body_num_res_blocks: res_blocks,
+            value_head_num_filters: nz(2),
+            value_head_hidden_layer_size: nz(filters),
+            policy_head_num_filters: nz(2 + res_blocks * 2),
+        }
+    }
+
+    fn opposing_kings_state<const W: usize, const H: usize>() -> BoardState<W, H> {
+        BoardState {
+            board: BoardSquare::<W, H>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (
+                    Coord::new((W - 1) as i8, (H - 1) as i8),
+                    Piece::new(Player::Black, Type::King),
+                ),
+            ]),
+            player: Player::White,
+        }
+    }
+
+    fn assert_eval_vs_random_suite(
+        device: &Device,
+        exec_forced: EvalExecution,
+        exec_choice: EvalExecution,
+    ) {
+        let cfg = tiny_nn_config(6, 0);
+
+        let moves_1x2 = all_possible_moves_idx(1, 2);
+        let model_1x2 = PolicyValueNet::new(1, 2, moves_1x2.len(), cfg, device);
+        assert_eq!(
+            eval_vs_random(
+                SearchConfig {
+                    all_possible_moves_idx: &moves_1x2,
+                    exploration_factor: 1.0,
+                    num_rollouts_per_state: 4,
+                },
+                &model_1x2,
+                device,
+                exec_forced,
+                &opposing_kings_state::<1, 2>(),
+                6,
+            ),
+            EvalStats {
+                wins: 3,
+                draws: 0,
+                losses: 3,
+            }
+        );
+
+        let moves_2x2 = all_possible_moves_idx(2, 2);
+        let model_2x2 = PolicyValueNet::new(2, 2, moves_2x2.len(), cfg, device);
+        let stats = eval_vs_random(
+            SearchConfig {
+                all_possible_moves_idx: &moves_2x2,
+                exploration_factor: 1.0,
+                num_rollouts_per_state: 20,
+            },
+            &model_2x2,
+            device,
+            exec_choice,
+            &opposing_kings_state::<2, 2>(),
+            4,
+        );
+        assert_eq!(stats.games(), 4);
+        assert!(stats.wins >= 2);
+    }
+
+    fn assert_mixed_arch_match(device: &Device, exec: EvalExecution, num_openings: usize) {
+        let cfg_a = tiny_nn_config(6, 0);
+        let cfg_b = tiny_nn_config(10, 1);
+        assert_ne!(cfg_a, cfg_b);
+
+        let moves_3x3 = all_possible_moves_idx(3, 3);
+        let model_a = PolicyValueNet::new(3, 3, moves_3x3.len(), cfg_a, device);
+        let model_b = PolicyValueNet::new(3, 3, moves_3x3.len(), cfg_b, device);
+        let search_config = SearchConfig {
+            all_possible_moves_idx: &moves_3x3,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+        };
+        let openings = generate_openings(
+            &opposing_kings_state::<3, 3>(),
+            num_openings,
+            2,
+            &mut StdRng::seed_from_u64(31),
+        );
+        let stats = eval_match(search_config, &model_a, &model_b, device, exec, &openings);
+        assert_eq!(stats.games(), num_openings * 2);
+        assert_eq!(stats.as_white.games(), num_openings);
+        assert_eq!(stats.as_black.games(), num_openings);
+        assert!(stats.total_plies >= num_openings * 2);
+        assert!((0.0..=1.0).contains(&stats.score()));
+    }
+
+    #[test]
+    fn test_eval_execution_for_device() {
+        assert_eq!(
+            EvalExecution::for_device(ComputeDevice::Cpu, nz(128), None),
+            EvalExecution::Direct { num_workers: None }
+        );
+        assert_eq!(
+            EvalExecution::for_device(ComputeDevice::Cpu, nz(64), Some(nz(4))),
+            EvalExecution::Direct {
+                num_workers: Some(nz(4)),
+            }
+        );
+        assert_eq!(
+            EvalExecution::for_device(ComputeDevice::Cuda(0), nz(128), None),
+            EvalExecution::Batched {
+                inference_batch_size: nz(128),
+                num_workers: nz(256),
+            }
+        );
+        assert_eq!(
+            EvalExecution::for_device(ComputeDevice::Cuda(2), nz(64), Some(nz(10))),
+            EvalExecution::Batched {
+                inference_batch_size: nz(64),
+                num_workers: nz(10),
+            }
+        );
+    }
+
+    #[test]
+    fn test_run_batched_games_and_panic_propagation() {
+        let device = Device::flex();
+        let moves_idx = all_possible_moves_idx(3, 3);
+        let model_a = PolicyValueNet::new(3, 3, moves_idx.len(), tiny_nn_config(6, 0), &device);
+        let model_b = PolicyValueNet::new(3, 3, moves_idx.len(), tiny_nn_config(10, 1), &device);
+        let search_config = SearchConfig {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+        };
+        let state = opposing_kings_state::<3, 3>();
+        let expected_v = [&model_a, &model_b].map(|m| {
+            MctsSearch::direct(search_config, m, &device)
+                .value_and_policy(&state)
+                .unwrap()
+                .0
+        });
+
+        // Multi-game execution with num_workers < num_games and mixed-arch models.
+        let mut results = run_batched_games(
+            &[&model_a, &model_b],
+            &device,
+            6,
+            nz(2),
+            nz(4),
+            |g, worker| {
+                let search = MctsSearch::batched(search_config, worker, g % 2);
+                Ok((g, search.value_and_policy(&state)?.0))
+            },
+        );
+        results.sort_by_key(|&(g, _)| g);
+        assert_eq!(results.len(), 6);
+        for (idx, (g, v)) in results.into_iter().enumerate() {
+            assert_eq!(g, idx);
+            assert!((v - expected_v[idx % 2]).abs() < 1e-5);
+        }
+
+        // num_workers > num_games caps workers to num_games.
+        let capped = run_batched_games(&[&model_a], &device, 2, nz(8), nz(16), |g, worker| {
+            let search = MctsSearch::batched(search_config, worker, 0);
+            Ok((g, search.value_and_policy(&state)?.0))
+        });
+        assert_eq!(capped.len(), 2);
+
+        // Worker panic unblocks server and peer workers and propagates after joining.
+        let started = std::time::Instant::now();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_batched_games(&[&model_a], &device, 8, nz(4), nz(4), |g, worker| {
+                if g == 1 {
+                    panic!("simulated batched worker panic");
+                }
+                let search = MctsSearch::batched(search_config, worker, 0);
+                let mut visited = FxHashSet::default();
+                search.search_best_move(&state, &mut visited)
+            })
+        }));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let payload = panic_res.expect_err("expected worker panic to propagate");
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            msg.contains("simulated batched worker panic"),
+            "unexpected panic payload: {msg:?}"
+        );
+    }
+
+    #[test]
+    fn test_eval_vs_random_batched() {
+        let device = Device::flex();
+        assert_eval_vs_random_suite(
+            &device,
+            EvalExecution::Batched {
+                inference_batch_size: nz(2),
+                num_workers: nz(4),
+            },
+            EvalExecution::Batched {
+                inference_batch_size: nz(8),
+                num_workers: nz(16),
+            },
+        );
+    }
+
+    #[test]
+    fn test_eval_match_batched_mixed_architectures() {
+        let device = Device::flex();
+        let cfg_a = tiny_nn_config(6, 0);
+        let cfg_b = tiny_nn_config(10, 1);
+
+        // Forced-outcome 1x3 board verifies exact color-swapped scoring through batched eval_match.
+        let moves_1x3 = all_possible_moves_idx(1, 3);
+        let m1_a = PolicyValueNet::new(1, 3, moves_1x3.len(), cfg_a, &device);
+        let m1_b = PolicyValueNet::new(1, 3, moves_1x3.len(), cfg_b, &device);
+        let forced_stats = eval_match(
+            SearchConfig {
+                all_possible_moves_idx: &moves_1x3,
+                exploration_factor: 1.0,
+                num_rollouts_per_state: 4,
+            },
+            &m1_a,
+            &m1_b,
+            &device,
+            EvalExecution::Batched {
+                inference_batch_size: nz(2),
+                num_workers: nz(4),
+            },
+            &vec![opposing_kings_state::<1, 3>(); 3],
+        );
+        assert_eq!(
+            forced_stats,
+            MatchStats {
+                as_white: EvalStats {
+                    wins: 0,
+                    draws: 0,
+                    losses: 3,
+                },
+                as_black: EvalStats {
+                    wins: 3,
+                    draws: 0,
+                    losses: 0,
+                },
+                total_plies: 12,
+            }
+        );
+
+        // Single-worker batch=1 matches Direct identically on mixed architectures.
+        let moves_3x3 = all_possible_moves_idx(3, 3);
+        let model_a = PolicyValueNet::new(3, 3, moves_3x3.len(), cfg_a, &device);
+        let model_b = PolicyValueNet::new(3, 3, moves_3x3.len(), cfg_b, &device);
+        let search_config = SearchConfig {
+            all_possible_moves_idx: &moves_3x3,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+        };
+        let openings = generate_openings(
+            &opposing_kings_state::<3, 3>(),
+            2,
+            2,
+            &mut StdRng::seed_from_u64(31),
+        );
+        assert_eq!(
+            eval_match(
+                search_config,
+                &model_a,
+                &model_b,
+                &device,
+                EvalExecution::Batched {
+                    inference_batch_size: nz(1),
+                    num_workers: nz(1),
+                },
+                &openings,
+            ),
+            eval_match(
+                search_config,
+                &model_a,
+                &model_b,
+                &device,
+                EvalExecution::Direct {
+                    num_workers: Some(nz(2)),
+                },
+                &openings,
+            )
+        );
+
+        // Multi-worker batched mixed-architecture match.
+        assert_mixed_arch_match(
+            &device,
+            EvalExecution::Batched {
+                inference_batch_size: nz(2),
+                num_workers: nz(4),
+            },
+            3,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires CUDA runtime"]
+    fn test_cuda_eval_vs_random() {
+        let compute_device = ComputeDevice::Cuda(0);
+        let device = compute_device.to_burn_device();
+        assert_eval_vs_random_suite(
+            &device,
+            EvalExecution::for_device(compute_device, nz(4), None),
+            EvalExecution::for_device(compute_device, nz(2), Some(nz(4))),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires CUDA runtime"]
+    fn test_cuda_eval_match_mixed_architectures() {
+        let compute_device = ComputeDevice::Cuda(0);
+        let device = compute_device.to_burn_device();
+        assert_mixed_arch_match(
+            &device,
+            EvalExecution::for_device(compute_device, nz(2), None),
+            2,
+        );
     }
 }
