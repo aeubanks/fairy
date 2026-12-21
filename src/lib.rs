@@ -7,6 +7,7 @@
     clippy::collapsible_if,
     clippy::too_many_arguments
 )]
+mod batch_eval;
 pub mod board;
 pub mod coord;
 pub mod moves;

@@ -1,3 +1,4 @@
+use crate::batch_eval::{BatchWorker, Stopped};
 use crate::board::{presets, Board, BoardSquare, Move};
 use crate::coord::Coord;
 use crate::moves;
@@ -575,7 +576,7 @@ pub struct NnPlayer<const W: usize, const H: usize> {
     all_possible_moves_idx: FxHashMap<Move, usize>,
     exploration_factor: f32,
     num_rollouts_per_state: NonZeroUsize,
-    model: Arc<PolicyValueNet>,
+    model: Box<PolicyValueNet>,
     device: Device,
 }
 
@@ -594,7 +595,7 @@ impl<const W: usize, const H: usize> NnPlayer<W, H> {
         let all_possible_moves_idx = all_possible_moves_idx(W as i8, H as i8);
         let num_moves = all_possible_moves_idx.len();
         let device = compute_device.to_burn_device();
-        let model = Arc::new(try_load_model::<W, H>(path, num_moves, &device)?);
+        let model = Box::new(try_load_model::<W, H>(path, num_moves, &device)?);
         Ok(Self {
             all_possible_moves_idx,
             exploration_factor,
@@ -609,14 +610,15 @@ impl<const W: usize, const H: usize> NnPlayer<W, H> {
     }
 
     pub fn select_move(&self, game: &mut GameState<W, H>) -> Option<NnMove> {
-        let search = MctsSearch {
+        let config = SearchConfig {
             all_possible_moves_idx: &self.all_possible_moves_idx,
             exploration_factor: self.exploration_factor,
             num_rollouts_per_state: self.num_rollouts_per_state.get(),
-            model: Arc::clone(&self.model),
-            device: &self.device,
         };
-        search.search_best_move(&game.state, &mut game.visited)
+        let search = MctsSearch::direct(config, &self.model, &self.device);
+        search
+            .search_best_move(&game.state, &mut game.visited)
+            .expect("Direct evaluator cannot stop")
     }
 }
 
@@ -700,47 +702,106 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         self.try_load_vars(p).unwrap_or_else(|err| panic!("{err}"));
     }
 
-    fn search(&self) -> MctsSearch<'_, W, H> {
-        MctsSearch {
+    fn search_config(&self) -> SearchConfig<'_> {
+        SearchConfig {
             all_possible_moves_idx: &self.all_possible_moves_idx,
             exploration_factor: self.exploration_factor,
             num_rollouts_per_state: self.num_rollouts_per_state,
-            model: Arc::new(self.model.valid()),
-            device: &self.device,
+        }
+    }
+
+    fn search_with<'a>(&'a self, model: &'a PolicyValueNet) -> MctsSearch<'a, W, H> {
+        MctsSearch::direct(self.search_config(), model, &self.device)
+    }
+
+    #[cfg(test)]
+    fn with_search<R>(&self, f: impl FnOnce(MctsSearch<'_, W, H>) -> R) -> R {
+        let model = self.model.valid();
+        f(self.search_with(&model))
+    }
+}
+
+struct EvalOutput {
+    value: f32,
+    policy_logits: Vec<f32>,
+}
+
+enum LeafEvaluator<'a, const W: usize, const H: usize> {
+    Direct {
+        model: &'a PolicyValueNet,
+        device: &'a Device,
+    },
+    #[cfg_attr(not(test), expect(dead_code))]
+    Batched {
+        worker: &'a BatchWorker<BoardState<W, H>, EvalOutput>,
+        model_id: usize,
+    },
+}
+
+#[derive(Copy, Clone)]
+struct SearchConfig<'a> {
+    all_possible_moves_idx: &'a FxHashMap<Move, usize>,
+    exploration_factor: f32,
+    num_rollouts_per_state: usize,
+}
+
+struct MctsSearch<'a, const W: usize, const H: usize> {
+    config: SearchConfig<'a>,
+    evaluator: LeafEvaluator<'a, W, H>,
+}
+
+impl<'a, const W: usize, const H: usize> MctsSearch<'a, W, H> {
+    fn direct(config: SearchConfig<'a>, model: &'a PolicyValueNet, device: &'a Device) -> Self {
+        Self {
+            config,
+            evaluator: LeafEvaluator::Direct { model, device },
+        }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn batched(
+        config: SearchConfig<'a>,
+        worker: &'a BatchWorker<BoardState<W, H>, EvalOutput>,
+        model_id: usize,
+    ) -> Self {
+        Self {
+            config,
+            evaluator: LeafEvaluator::Batched { worker, model_id },
         }
     }
 }
 
-struct MctsSearch<'a, const W: usize, const H: usize> {
-    all_possible_moves_idx: &'a FxHashMap<Move, usize>,
-    exploration_factor: f32,
-    num_rollouts_per_state: usize,
-    model: Arc<PolicyValueNet>,
-    device: &'a Device,
-}
-
 impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
-    fn save_vars(&self, p: impl AsRef<Path>) {
-        save_model(&self.model, p);
-    }
+    fn value_and_policy(
+        &self,
+        state: &BoardState<W, H>,
+    ) -> Result<(f32, FxHashMap<Move, f32>), Stopped> {
+        let EvalOutput {
+            value,
+            policy_logits,
+        } = match self.evaluator {
+            LeafEvaluator::Direct { model, device } => {
+                let xs = boards_to_tensor([(&state.board, state.player)], device);
 
-    fn value_and_policy(&self, state: &BoardState<W, H>) -> (f32, FxHashMap<Move, f32>) {
-        let xs = boards_to_tensor([(&state.board, state.player)], self.device);
+                let (pt, vt) = model.forward(xs);
 
-        let (pt, vt) = self.model.forward(xs);
+                let [v_batch] = vt.dims();
+                let [p_batch, _] = pt.dims();
+                assert_eq!(v_batch, 1);
+                assert_eq!(p_batch, 1);
 
-        let [v_batch] = vt.dims();
-        let [p_batch, _] = pt.dims();
-        assert_eq!(v_batch, 1);
-        assert_eq!(p_batch, 1);
+                EvalOutput {
+                    value: vt.into_scalar::<f32>(),
+                    policy_logits: pt.into_data().try_to_vec::<f32>().unwrap(),
+                }
+            }
+            LeafEvaluator::Batched { worker, model_id } => worker.infer(model_id, state.clone())?,
+        };
 
-        let v = vt.into_scalar::<f32>();
-        let policy_logits = pt.into_data().try_to_vec::<f32>().unwrap();
-
-        (
-            v,
-            move_probabilities(&policy_logits, self.all_possible_moves_idx, state),
-        )
+        Ok((
+            value,
+            move_probabilities(&policy_logits, self.config.all_possible_moves_idx, state),
+        ))
     }
 
     fn perform_one_rollout(
@@ -748,11 +809,11 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         node: &mut MctsNode,
         state: &BoardState<W, H>,
         visited: &mut FxHashSet<BoardState<W, H>>,
-    ) -> f32 {
+    ) -> Result<f32, Stopped> {
         match node {
             MctsNode::Leaf { result, n } => {
                 *n = n.checked_add(1).unwrap();
-                result.value()
+                Ok(result.value())
             }
             MctsNode::Parent(parent) => {
                 assert!(visited.insert(state.clone()));
@@ -762,7 +823,7 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
                         Some(child) => (-child.v(), child.n()),
                         None => (0.0, 0),
                     };
-                    q_val + self.exploration_factor * prior * n_sqrt / (1.0 + child_n as f32)
+                    q_val + self.config.exploration_factor * prior * n_sqrt / (1.0 + child_n as f32)
                 };
                 let best_move = *parent
                     .policy
@@ -772,18 +833,21 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
                     .0;
 
                 let next_state = state.make_move(best_move);
-                let q = if let Some(child) = parent.children.get_mut(&best_move) {
-                    -self.perform_one_rollout(child, &next_state, visited)
+                let q_res = if let Some(child) = parent.children.get_mut(&best_move) {
+                    self.perform_one_rollout(child, &next_state, visited)
+                        .map(|v| -v)
                 } else {
-                    let child = self.create_node(&next_state, visited);
-                    let q = -child.v();
-                    parent.children.insert(best_move, child);
-                    q
+                    self.create_node(&next_state, visited).map(|child| {
+                        let q = -child.v();
+                        parent.children.insert(best_move, child);
+                        q
+                    })
                 };
                 assert!(visited.remove(state));
+                let q = q_res?;
                 parent.q += q;
                 parent.n = parent.n.checked_add(1).unwrap();
-                q
+                Ok(q)
             }
         }
     }
@@ -792,28 +856,31 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         &self,
         state: &BoardState<W, H>,
         visited: &FxHashSet<BoardState<W, H>>,
-    ) -> MctsNode {
+    ) -> Result<MctsNode, Stopped> {
         if let Some(result) = state.game_result(visited) {
-            return MctsNode::Leaf {
+            return Ok(MctsNode::Leaf {
                 result,
                 n: NonZeroU32::MIN,
-            };
+            });
         }
-        let (v, policy) = self.value_and_policy(state);
-        MctsNode::Parent(MctsParent {
+        let (v, policy) = self.value_and_policy(state)?;
+        Ok(MctsNode::Parent(MctsParent {
             n: NonZeroU32::MIN,
             q: v,
             policy,
             children: Default::default(),
-        })
+        }))
     }
 
-    fn get_examples(&self, starting_state: &BoardState<W, H>) -> SelfPlayGame<W, H> {
+    fn get_examples(
+        &self,
+        starting_state: &BoardState<W, H>,
+    ) -> Result<SelfPlayGame<W, H>, Stopped> {
         let mut state = starting_state.clone();
         let mut examples = Vec::<MctsExample<W, H>>::default();
 
         let mut visited = FxHashSet::default();
-        let mut node = self.create_node(&state, &visited);
+        let mut node = self.create_node(&state, &visited)?;
         let mut rng = thread_rng();
         loop {
             match &mut node {
@@ -828,8 +895,8 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
                 MctsNode::Leaf { .. } => {}
             }
             // perform some rollouts from current depth
-            for _ in 0..self.num_rollouts_per_state {
-                self.perform_one_rollout(&mut node, &state, &mut visited);
+            for _ in 0..self.config.num_rollouts_per_state {
+                self.perform_one_rollout(&mut node, &state, &mut visited)?;
             }
             match node {
                 MctsNode::Leaf { result, .. } => {
@@ -840,10 +907,10 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
                             e.reward *= -1.0;
                         }
                     }
-                    return SelfPlayGame {
+                    return Ok(SelfPlayGame {
                         examples,
                         outcome: result.outcome(state.player),
-                    };
+                    });
                 }
                 MctsNode::Parent(mut parent) => {
                     let improved_policy = Mcts::<W, H>::node_improved_policy(&parent);
@@ -867,13 +934,13 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         &self,
         state: &BoardState<W, H>,
         visited: &mut FxHashSet<BoardState<W, H>>,
-    ) -> Option<NnMove> {
-        let mut node = self.create_node(state, visited);
+    ) -> Result<Option<NnMove>, Stopped> {
+        let mut node = self.create_node(state, visited)?;
         if matches!(node, MctsNode::Leaf { .. }) {
-            return None;
+            return Ok(None);
         }
-        for _ in 0..self.num_rollouts_per_state {
-            self.perform_one_rollout(&mut node, state, visited);
+        for _ in 0..self.config.num_rollouts_per_state {
+            self.perform_one_rollout(&mut node, state, visited)?;
         }
         match node {
             MctsNode::Parent(parent) => {
@@ -881,12 +948,12 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
                 let child = &parent.children[&best];
                 let value = -child.v();
                 let value = if value == 0.0 { 0.0 } else { value };
-                Some(NnMove {
+                Ok(Some(NnMove {
                     mv: best,
                     value,
                     visits: child.n(),
                     total_visits: parent.n.get() - 1,
-                })
+                }))
             }
             MctsNode::Leaf { .. } => unreachable!("non-terminal root must remain Parent"),
         }
@@ -896,10 +963,11 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         &self,
         state: &BoardState<W, H>,
         visited: &mut FxHashSet<BoardState<W, H>>,
-    ) -> Move {
-        self.search_best_move(state, visited)
+    ) -> Result<Move, Stopped> {
+        Ok(self
+            .search_best_move(state, visited)?
             .expect("non-terminal root must be Parent")
-            .mv
+            .mv)
     }
 
     fn play_vs_random(
@@ -907,54 +975,66 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         starting_state: &BoardState<W, H>,
         model_player: Player,
         rng: &mut impl Rng,
-    ) -> GameOutcome {
+    ) -> Result<GameOutcome, Stopped> {
         play_game(starting_state, |state, visited| {
             if state.player == model_player {
                 self.select_best_move(state, visited)
             } else {
                 let legal_moves = moves::all_legal_moves(&state.board, state.player);
-                legal_moves[rng.gen_range(0..legal_moves.len())]
+                Ok(legal_moves[rng.gen_range(0..legal_moves.len())])
             }
         })
-        .0
+        .map(|(outcome, _)| outcome)
     }
+}
 
-    fn eval_vs_random(&self, starting_state: &BoardState<W, H>, num_games: usize) -> EvalStats {
-        assert!(
-            num_games > 0 && num_games.is_multiple_of(2),
-            "eval num_games must be positive and even: {num_games}"
-        );
-        let results = run_parallel_games(num_games, |g| {
-            let model_player = if g.is_multiple_of(2) {
-                Player::White
-            } else {
-                Player::Black
-            };
-            let mut rng = thread_rng();
-            (
-                model_player,
-                self.play_vs_random(starting_state, model_player, &mut rng),
-            )
-        });
-        let mut stats = EvalStats::default();
-        for (model_player, outcome) in results {
-            stats.record(outcome, model_player);
-        }
-        stats
+fn eval_vs_random<const W: usize, const H: usize>(
+    config: SearchConfig<'_>,
+    model: &PolicyValueNet,
+    device: &Device,
+    starting_state: &BoardState<W, H>,
+    num_games: usize,
+) -> EvalStats {
+    assert!(
+        num_games > 0 && num_games.is_multiple_of(2),
+        "eval num_games must be positive and even: {num_games}"
+    );
+    let results = run_parallel_games(num_games, |g| {
+        let model_player = if g.is_multiple_of(2) {
+            Player::White
+        } else {
+            Player::Black
+        };
+        let search = MctsSearch::direct(config, model, device);
+        let mut rng = thread_rng();
+        (
+            model_player,
+            search
+                .play_vs_random(starting_state, model_player, &mut rng)
+                .expect("Direct evaluator cannot stop"),
+        )
+    });
+    let mut stats = EvalStats::default();
+    for (model_player, outcome) in results {
+        stats.record(outcome, model_player);
     }
+    stats
 }
 
 fn play_game<const W: usize, const H: usize>(
     starting_state: &BoardState<W, H>,
-    mut choose_move: impl FnMut(&BoardState<W, H>, &mut FxHashSet<BoardState<W, H>>) -> Move,
-) -> (GameOutcome, usize) {
+    mut choose_move: impl FnMut(
+        &BoardState<W, H>,
+        &mut FxHashSet<BoardState<W, H>>,
+    ) -> Result<Move, Stopped>,
+) -> Result<(GameOutcome, usize), Stopped> {
     let mut state = starting_state.clone();
     let mut visited = FxHashSet::default();
     loop {
         if let Some(result) = state.game_result(&visited) {
-            return (result.outcome(state.player), visited.len());
+            return Ok((result.outcome(state.player), visited.len()));
         }
-        let m = choose_move(&state, &mut visited);
+        let m = choose_move(&state, &mut visited)?;
         let next_state = state.make_move(m);
         assert!(visited.insert(state));
         state = next_state;
@@ -965,7 +1045,7 @@ fn play_match_game<const W: usize, const H: usize>(
     white: &MctsSearch<'_, W, H>,
     black: &MctsSearch<'_, W, H>,
     starting_state: &BoardState<W, H>,
-) -> (GameOutcome, usize) {
+) -> Result<(GameOutcome, usize), Stopped> {
     play_game(starting_state, |state, visited| match state.player {
         Player::White => white.select_best_move(state, visited),
         Player::Black => black.select_best_move(state, visited),
@@ -1006,19 +1086,24 @@ fn generate_openings<const W: usize, const H: usize>(
 }
 
 fn eval_match<const W: usize, const H: usize>(
-    model_a: &MctsSearch<'_, W, H>,
-    model_b: &MctsSearch<'_, W, H>,
+    config: SearchConfig<'_>,
+    model_a: &PolicyValueNet,
+    model_b: &PolicyValueNet,
+    device: &Device,
     openings: &[BoardState<W, H>],
 ) -> MatchStats {
     assert!(!openings.is_empty(), "openings must not be empty");
     let results = run_parallel_games(openings.len() * 2, |g| {
         let opening = &openings[g / 2];
+        let search_a = MctsSearch::direct(config, model_a, device);
+        let search_b = MctsSearch::direct(config, model_b, device);
         let (model_a_player, white, black) = if g.is_multiple_of(2) {
-            (Player::White, model_a, model_b)
+            (Player::White, &search_a, &search_b)
         } else {
-            (Player::Black, model_b, model_a)
+            (Player::Black, &search_b, &search_a)
         };
-        let (outcome, plies) = play_match_game(white, black, opening);
+        let (outcome, plies) =
+            play_match_game(white, black, opening).expect("Direct evaluator cannot stop");
         (model_a_player, outcome, plies)
     });
     let mut stats = MatchStats::default();
@@ -1380,7 +1465,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         starting_state: &BoardState<W, H>,
         replay_buffer: &mut ReplayBuffer<W, H>,
         epochs: usize,
-        mut on_epoch: impl FnMut(usize, &TrainingStats, &MctsSearch<'_, W, H>),
+        mut on_epoch: impl FnMut(usize, &TrainingStats, &PolicyValueNet, SearchConfig<'_>, &Device),
     ) -> Self {
         if epochs == 0 {
             return self;
@@ -1398,6 +1483,12 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             mut optim,
             device,
         } = self;
+
+        let search_config = SearchConfig {
+            all_possible_moves_idx: &all_possible_moves_idx,
+            exploration_factor,
+            num_rollouts_per_state,
+        };
 
         let num_workers = std::thread::available_parallelism()
             .map(usize::from)
@@ -1429,14 +1520,10 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                         while !stop.load(Ordering::Acquire) {
                             let worker_model = Arc::clone(&latest_model.read().unwrap());
 
-                            let search = MctsSearch {
-                                all_possible_moves_idx: &all_possible_moves_idx,
-                                exploration_factor,
-                                num_rollouts_per_state,
-                                model: worker_model,
-                                device: &device,
-                            };
-                            let game = search.get_examples(starting_state);
+                            let search = MctsSearch::direct(search_config, &worker_model, &device);
+                            let game = search
+                                .get_examples(starting_state)
+                                .expect("Direct evaluator cannot stop");
 
                             let Ok(mut state) = replay.lock() else {
                                 break;
@@ -1513,14 +1600,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                     value_loss: step_stats.value_loss,
                     policy_loss: step_stats.policy_loss,
                 };
-                let search = MctsSearch {
-                    all_possible_moves_idx: &all_possible_moves_idx,
-                    exploration_factor,
-                    num_rollouts_per_state,
-                    model: valid_model,
-                    device: &device,
-                };
-                on_epoch(epoch, &stats, &search);
+                on_epoch(epoch, &stats, &valid_model, search_config, &device);
             }
 
             drop(stop_guard);
@@ -1618,7 +1698,7 @@ pub fn train_ai(
         &state,
         &mut replay_buffer,
         epochs,
-        |epoch, stats, search| {
+        |epoch, stats, model, search_config, device| {
             info!("-- epoch {epoch}/{epochs}");
             run_summary.record_epoch(stats);
 
@@ -1650,18 +1730,18 @@ pub fn train_ai(
 
             if let Some(save) = &save_vars_path {
                 info!("saving weights to {save:?}");
-                search.save_vars(save);
+                save_model(model, save);
                 if epoch.is_multiple_of(CHECKPOINT_INTERVAL_EPOCHS) {
                     let checkpoint = checkpoint_path(save, epoch);
                     info!("saving checkpoint to {checkpoint:?}");
-                    search.save_vars(&checkpoint);
+                    save_model(model, &checkpoint);
                 }
             }
             let elapsed = std::mem::replace(&mut epoch_timer, Timer::new()).elapsed();
             info!("epoch {epoch} took {elapsed:?}");
 
             if epoch.is_multiple_of(EVAL_INTERVAL_EPOCHS) {
-                let eval = search.eval_vs_random(&state, EVAL_GAMES);
+                let eval = eval_vs_random(search_config, model, device, &state, EVAL_GAMES);
                 info!(
                     "eval vs random ({} games): W={} D={} L={} score={:.3}",
                     eval.games(),
@@ -1705,9 +1785,12 @@ pub fn train_ai(
 
     println!("---------------------------");
     println!("playing game...");
-    let search = mcts.search();
+    let valid_model = mcts.model.valid();
+    let search = mcts.search_with(&valid_model);
     let mut visited = FxHashSet::default();
-    let mut node = search.create_node(&state, &visited);
+    let mut node = search
+        .create_node(&state, &visited)
+        .expect("Direct evaluator cannot stop");
     loop {
         println!("move {}", visited.len());
         println!("{:?}", state.board);
@@ -1720,7 +1803,9 @@ pub fn train_ai(
             break;
         }
         for _ in 0..num_rollouts_per_state {
-            search.perform_one_rollout(&mut node, &state, &mut visited);
+            search
+                .perform_one_rollout(&mut node, &state, &mut visited)
+                .expect("Direct evaluator cannot stop");
         }
         let m = mcts.best_move(&node);
         assert!(visited.insert(state.clone()));
@@ -1770,32 +1855,23 @@ pub fn play_match(
     let device = compute_device.to_burn_device();
 
     info!("loading model A from {:?}", model_a_path);
-    let model_a = Arc::new(load_model::<6, 6>(&model_a_path, num_moves, &device));
+    let model_a = load_model::<6, 6>(&model_a_path, num_moves, &device);
     info!("model A config: {:?}", model_a.config());
     info!("loading model B from {:?}", model_b_path);
-    let model_b = Arc::new(load_model::<6, 6>(&model_b_path, num_moves, &device));
+    let model_b = load_model::<6, 6>(&model_b_path, num_moves, &device);
     info!("model B config: {:?}", model_b.config());
 
-    let search_a = MctsSearch {
+    let search_config = SearchConfig {
         all_possible_moves_idx: &all_possible_moves_idx,
         exploration_factor,
         num_rollouts_per_state,
-        model: model_a,
-        device: &device,
-    };
-    let search_b = MctsSearch {
-        all_possible_moves_idx: &all_possible_moves_idx,
-        exploration_factor,
-        num_rollouts_per_state,
-        model: model_b,
-        device: &device,
     };
 
     let mut rng = StdRng::seed_from_u64(seed);
     let openings = generate_openings(&starting_state, num_games / 2, opening_plies, &mut rng);
 
     let timer = Timer::new();
-    let stats = eval_match(&search_a, &search_b, &openings);
+    let stats = eval_match(search_config, &model_a, &model_b, &device, &openings);
     let elapsed = timer.elapsed();
 
     let overall = stats.overall();
@@ -1858,7 +1934,7 @@ mod tests {
         };
 
         let mcts = Mcts::new(ComputeDevice::Cpu);
-        let game = mcts.search().get_examples(&state);
+        let game = mcts.with_search(|s| s.get_examples(&state).unwrap());
         assert_eq!(game.outcome, GameOutcome::Win(Player::White));
         let examples = game.examples;
         assert_eq!(examples.len(), 1);
@@ -1886,7 +1962,7 @@ mod tests {
         };
 
         let mcts = Mcts::new(ComputeDevice::Cpu);
-        let game = mcts.search().get_examples(&state);
+        let game = mcts.with_search(|s| s.get_examples(&state).unwrap());
         assert_eq!(game.outcome, GameOutcome::Win(Player::Black));
         let examples = game.examples;
         assert_eq!(examples.len(), 2);
@@ -1930,7 +2006,7 @@ mod tests {
         let state = forced_cycle_state();
 
         let mcts = Mcts::new(ComputeDevice::Cpu);
-        let game = mcts.search().get_examples(&state);
+        let game = mcts.with_search(|s| s.get_examples(&state).unwrap());
         assert_eq!(game.outcome, GameOutcome::Draw);
         assert_eq!(game.examples.len(), 4);
         for e in game.examples {
@@ -1946,7 +2022,7 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
-        let game = mcts.search().get_examples(&state);
+        let game = mcts.with_search(|s| s.get_examples(&state).unwrap());
         assert_eq!(game.outcome, GameOutcome::Draw);
         assert_eq!(game.examples.len(), 4);
         for e in game.examples {
@@ -1973,10 +2049,11 @@ mod tests {
         let stalemated = pre_stalemate.make_move(forced_push);
 
         let mcts = Mcts::with_params(ComputeDevice::Cpu, MctsParams::for_testing());
-        let search = mcts.search();
+        let valid_model = mcts.model.valid();
+        let search = mcts.search_with(&valid_model);
 
         // Reaching stalemate after White's forced push yields a draw example.
-        let game = search.get_examples(&pre_stalemate);
+        let game = search.get_examples(&pre_stalemate).unwrap();
         assert_eq!(game.outcome, GameOutcome::Draw);
         let examples = game.examples;
         assert_eq!(examples.len(), 1);
@@ -1986,7 +2063,7 @@ mod tests {
         assert_eq!(examples[0].policy[&forced_push], 1.0);
 
         // Starting directly from the already-stalemated state returns no examples.
-        let stalemated_game = search.get_examples(&stalemated);
+        let stalemated_game = search.get_examples(&stalemated).unwrap();
         assert_eq!(stalemated_game.outcome, GameOutcome::Draw);
         assert!(stalemated_game.examples.is_empty());
     }
@@ -2024,10 +2101,13 @@ mod tests {
         let mut visited = dummy_visited_states(MAX_DEPTH - 1);
 
         let mcts = Mcts::<3, 3>::new(ComputeDevice::Cpu);
-        let search = mcts.search();
-        let mut node = search.create_node(&state, &visited);
+        let valid_model = mcts.model.valid();
+        let search = mcts.search_with(&valid_model);
+        let mut node = search.create_node(&state, &visited).unwrap();
         for _ in 0..2 {
-            search.perform_one_rollout(&mut node, &state, &mut visited);
+            search
+                .perform_one_rollout(&mut node, &state, &mut visited)
+                .unwrap();
         }
 
         match &node {
@@ -2059,7 +2139,7 @@ mod tests {
         };
 
         let mcts = Mcts::with_params(ComputeDevice::Cpu, MctsParams::for_testing());
-        let game = mcts.search().get_examples(&state);
+        let game = mcts.with_search(|s| s.get_examples(&state).unwrap());
         let examples = game.examples;
         assert!(examples.len() > 4);
         assert!(examples.len() <= MAX_DEPTH);
@@ -2099,7 +2179,7 @@ mod tests {
         };
 
         let mcts = Mcts::new(ComputeDevice::Cpu);
-        let (v, p) = mcts.search().value_and_policy(&state);
+        let (v, p) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
         assert!((-1.0..=1.0).contains(&v));
         let prob_sum = p.iter().fold(0.0, |total, (_, &p)| total + p);
         assert!(prob_sum > 0.99 && prob_sum < 1.01);
@@ -2151,15 +2231,20 @@ mod tests {
     #[test]
     fn test_mcts_white_black() {
         let mcts = Mcts::new(ComputeDevice::Cpu);
-        let search = mcts.search();
-        let (v1, _) = search.value_and_policy(&BoardState {
-            board: presets::mini(),
-            player: Player::White,
-        });
-        let (v2, _) = search.value_and_policy(&BoardState {
-            board: presets::mini(),
-            player: Player::Black,
-        });
+        let valid_model = mcts.model.valid();
+        let search = mcts.search_with(&valid_model);
+        let (v1, _) = search
+            .value_and_policy(&BoardState {
+                board: presets::mini(),
+                player: Player::White,
+            })
+            .unwrap();
+        let (v2, _) = search
+            .value_and_policy(&BoardState {
+                board: presets::mini(),
+                player: Player::Black,
+            })
+            .unwrap();
         assert_eq!(v1, v2);
     }
 
@@ -2173,11 +2258,14 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let search = mcts.search();
+        let valid_model = mcts.model.valid();
+        let search = mcts.search_with(&valid_model);
         let mut visited = FxHashSet::default();
-        let mut node = search.create_node(&state, &visited);
+        let mut node = search.create_node(&state, &visited).unwrap();
         for _ in 0..20 {
-            search.perform_one_rollout(&mut node, &state, &mut visited);
+            search
+                .perform_one_rollout(&mut node, &state, &mut visited)
+                .unwrap();
         }
         assert_eq!(
             mcts.best_move(&node),
@@ -2249,11 +2337,12 @@ mod tests {
         replay_buffer: &mut ReplayBuffer<W, H>,
     ) -> (Mcts<W, H>, TrainingStats) {
         let mut recorded = None;
-        let trained = mcts.train_epochs(starting_state, replay_buffer, 1, |epoch, stats, _| {
-            assert_eq!(epoch, 0);
-            assert!(recorded.is_none());
-            recorded = Some(stats.clone());
-        });
+        let trained =
+            mcts.train_epochs(starting_state, replay_buffer, 1, |epoch, stats, _, _, _| {
+                assert_eq!(epoch, 0);
+                assert!(recorded.is_none());
+                recorded = Some(stats.clone());
+            });
         (trained, recorded.expect("expected on_epoch callback"))
     }
 
@@ -2277,7 +2366,7 @@ mod tests {
         assert!(mcts.optim.to_record().is_empty());
         let mut replay_buffer = ReplayBuffer::new(256);
 
-        let (before_v, _) = mcts.search().value_and_policy(&state);
+        let (before_v, _) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
         let (trained, stats) = train_one_epoch(mcts, &state, &mut replay_buffer);
         assert_eq!(stats.white_wins, 0);
         assert!(stats.black_wins >= 1);
@@ -2296,7 +2385,7 @@ mod tests {
         assert_eq!(replay_buffer.capacity(), 256);
         let record1 = trained.optim.to_record();
         assert!(!record1.is_empty());
-        let (after_v, _) = trained.search().value_and_policy(&state);
+        let (after_v, _) = trained.with_search(|s| s.value_and_policy(&state).unwrap());
         assert!((-1.0..=1.0).contains(&after_v));
         assert_ne!(before_v, after_v);
 
@@ -2319,7 +2408,7 @@ mod tests {
         assert!(!record2.is_empty());
         assert_eq!(record2.len(), record1.len());
         assert_ne!(record1.into_bytes().unwrap(), record2.into_bytes().unwrap());
-        let (after_v2, _) = trained.search().value_and_policy(&state);
+        let (after_v2, _) = trained.with_search(|s| s.value_and_policy(&state).unwrap());
         assert!((-1.0..=1.0).contains(&after_v2));
         assert_ne!(after_v, after_v2);
     }
@@ -2450,8 +2539,8 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
-        let game1 = mcts.search().get_examples(&state);
-        let game2 = mcts.search().get_examples(&state);
+        let game1 = mcts.with_search(|s| s.get_examples(&state).unwrap());
+        let game2 = mcts.with_search(|s| s.get_examples(&state).unwrap());
         assert_eq!(game1.examples.len(), 2);
         assert_eq!(game2.examples.len(), 2);
 
@@ -2497,21 +2586,24 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
-        let (before_v, _) = mcts.search().value_and_policy(&state);
+        let (before_v, _) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
         let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
 
         let mut called = 0;
-        let mcts = mcts.train_epochs(&state, &mut replay_buffer, 0, |_, _, _| {
+        let mcts = mcts.train_epochs(&state, &mut replay_buffer, 0, |_, _, _, _, _| {
             called += 1;
         });
         assert_eq!(called, 0);
         assert!(replay_buffer.is_empty());
         assert!(mcts.optim.to_record().is_empty());
-        assert_eq!(mcts.search().value_and_policy(&state).0, before_v);
+        assert_eq!(
+            mcts.with_search(|s| s.value_and_policy(&state).unwrap()).0,
+            before_v
+        );
 
         let mut seen_epochs = Vec::new();
         let mut total_positions = 0;
-        let trained = mcts.train_epochs(&state, &mut replay_buffer, 3, |epoch, stats, _| {
+        let trained = mcts.train_epochs(&state, &mut replay_buffer, 3, |epoch, stats, _, _, _| {
             seen_epochs.push(epoch);
             assert_eq!(stats.white_wins, 0);
             assert!(stats.black_wins >= 2);
@@ -2546,7 +2638,7 @@ mod tests {
         let mut replay_buffer = ReplayBuffer::new(256);
 
         let trainer_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = mcts.train_epochs(&state, &mut replay_buffer, 3, |epoch, _, _| {
+            let _ = mcts.train_epochs(&state, &mut replay_buffer, 3, |epoch, _, _, _, _| {
                 if epoch == 0 {
                     panic!("simulated callback panic");
                 }
@@ -2616,8 +2708,8 @@ mod tests {
         let mcts1 = Mcts::new(ComputeDevice::Cpu);
         let mut mcts2 = Mcts::new(ComputeDevice::Cpu);
 
-        let (v1, p1) = mcts1.search().value_and_policy(&state);
-        let (v2, _) = mcts2.search().value_and_policy(&state);
+        let (v1, p1) = mcts1.with_search(|s| s.value_and_policy(&state).unwrap());
+        let (v2, _) = mcts2.with_search(|s| s.value_and_policy(&state).unwrap());
         assert_ne!(v1, v2);
 
         let guard = TempFileGuard::new_bpk("mcts_save_load");
@@ -2625,7 +2717,7 @@ mod tests {
         mcts1.save_vars(&guard);
         mcts2.load_vars(&guard);
 
-        let (v_loaded, p_loaded) = mcts2.search().value_and_policy(&state);
+        let (v_loaded, p_loaded) = mcts2.with_search(|s| s.value_and_policy(&state).unwrap());
         assert_eq!(v1, v_loaded);
         assert_eq!(p1, p_loaded);
     }
@@ -2648,19 +2740,19 @@ mod tests {
         let mut replay_buffer = ReplayBuffer::new(256);
 
         let search_guard = TempFileGuard::new_bpk("mcts_search_save_load_after_train");
-        let trained = mcts.train_epochs(&state, &mut replay_buffer, 1, |_, _, search| {
-            search.save_vars(&search_guard);
+        let trained = mcts.train_epochs(&state, &mut replay_buffer, 1, |_, _, model, _, _| {
+            save_model(model, &search_guard);
         });
 
         let guard = TempFileGuard::new_bpk("mcts_save_load_after_train");
         // Save immediately after train without calling value_and_policy or valid() first.
         trained.save_vars(&guard);
 
-        let (v_trained, p_trained) = trained.search().value_and_policy(&state);
+        let (v_trained, p_trained) = trained.with_search(|s| s.value_and_policy(&state).unwrap());
         for saved in [&guard, &search_guard] {
             let mut loaded = Mcts::<2, 2>::new(ComputeDevice::Cpu);
             loaded.load_vars(saved);
-            let (v_loaded, p_loaded) = loaded.search().value_and_policy(&state);
+            let (v_loaded, p_loaded) = loaded.with_search(|s| s.value_and_policy(&state).unwrap());
             assert_eq!(v_trained, v_loaded);
             assert_eq!(p_trained, p_loaded);
         }
@@ -2698,7 +2790,7 @@ mod tests {
             player: Player::White,
         };
         let mcts1 = Mcts::<2, 2>::new(ComputeDevice::Cpu);
-        let (v1, p1) = mcts1.search().value_and_policy(&state);
+        let (v1, p1) = mcts1.with_search(|s| s.value_and_policy(&state).unwrap());
 
         let base_bpk = TempFileGuard::new_bpk("checkpoint_round_trip");
         let base_no_ext = base_bpk.0.with_extension("");
@@ -2707,7 +2799,10 @@ mod tests {
             let ckpt = checkpoint_path(base, epoch);
             let on_disk = TempFileGuard(ckpt.with_extension("bpk"));
             let mut mcts2 = Mcts::<2, 2>::new(ComputeDevice::Cpu);
-            assert_ne!(mcts2.search().value_and_policy(&state).0, v1);
+            assert_ne!(
+                mcts2.with_search(|s| s.value_and_policy(&state).unwrap()).0,
+                v1
+            );
 
             mcts1.save_vars(&ckpt);
             assert!(
@@ -2717,7 +2812,7 @@ mod tests {
             );
 
             mcts2.load_vars(&ckpt);
-            let (v_loaded, p_loaded) = mcts2.search().value_and_policy(&state);
+            let (v_loaded, p_loaded) = mcts2.with_search(|s| s.value_and_policy(&state).unwrap());
             assert_eq!(v1, v_loaded);
             assert_eq!(p1, p_loaded);
         }
@@ -2837,17 +2932,20 @@ mod tests {
         let child_state = state.make_move(white_move);
 
         let mcts = Mcts::<1, 3>::new(ComputeDevice::Cpu);
-        let search = mcts.search();
-        let (v0, _) = search.value_and_policy(&state);
-        let (v1, _) = search.value_and_policy(&child_state);
+        let valid_model = mcts.model.valid();
+        let search = mcts.search_with(&valid_model);
+        let (v0, _) = search.value_and_policy(&state).unwrap();
+        let (v1, _) = search.value_and_policy(&child_state).unwrap();
 
         let mut visited = FxHashSet::default();
-        let mut root = search.create_node(&state, &visited);
+        let mut root = search.create_node(&state, &visited).unwrap();
         assert_eq!(root.n(), 1);
         assert_eq!(root.v(), v0);
 
         // Rollout 1 expands the single child as a Parent without double-counting.
-        let q1 = search.perform_one_rollout(&mut root, &state, &mut visited);
+        let q1 = search
+            .perform_one_rollout(&mut root, &state, &mut visited)
+            .unwrap();
         assert_eq!(q1, -v1);
         assert_eq!(root.n(), 2);
         assert!((root.v() - (v0 - v1) / 2.0).abs() < 1e-6);
@@ -2861,7 +2959,9 @@ mod tests {
         assert!(matches!(child, MctsNode::Parent(_)));
 
         // Rollout 2 expands the child to the terminal black capture (-1.0 for White -> +1.0 for Black).
-        let q2 = search.perform_one_rollout(&mut root, &state, &mut visited);
+        let q2 = search
+            .perform_one_rollout(&mut root, &state, &mut visited)
+            .unwrap();
         assert_eq!(q2, -1.0);
         assert_eq!(root.n(), 3);
         assert!((root.v() - (v0 - v1 - 1.0) / 3.0).abs() < 1e-6);
@@ -2896,11 +2996,14 @@ mod tests {
             player: Player::White,
         };
         let mcts = Mcts::<2, 2>::new(ComputeDevice::Cpu);
-        let search = mcts.search();
+        let valid_model = mcts.model.valid();
+        let search = mcts.search_with(&valid_model);
         let mut visited = FxHashSet::default();
-        let mut root = search.create_node(&state, &visited);
+        let mut root = search.create_node(&state, &visited).unwrap();
 
-        search.perform_one_rollout(&mut root, &state, &mut visited);
+        search
+            .perform_one_rollout(&mut root, &state, &mut visited)
+            .unwrap();
 
         let MctsNode::Parent(parent) = &root else {
             panic!("expected root to remain Parent");
@@ -3132,11 +3235,14 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let white_mcts = Mcts::with_params(ComputeDevice::Cpu, params.clone());
-        let white_search = white_mcts.search();
+        let white_mcts = Mcts::<1, 2>::with_params(ComputeDevice::Cpu, params.clone());
+        let white_model = white_mcts.model.valid();
+        let white_search = white_mcts.search_with(&white_model);
         for model_player in [Player::White, Player::Black] {
             assert_eq!(
-                white_search.play_vs_random(&white_win, model_player, &mut rng),
+                white_search
+                    .play_vs_random(&white_win, model_player, &mut rng)
+                    .unwrap(),
                 GameOutcome::Win(Player::White)
             );
         }
@@ -3149,20 +3255,26 @@ mod tests {
             player: Player::White,
         };
         let black_mcts = Mcts::with_params(ComputeDevice::Cpu, params.clone());
-        let black_search = black_mcts.search();
+        let black_model = black_mcts.model.valid();
+        let black_search = black_mcts.search_with(&black_model);
         for model_player in [Player::White, Player::Black] {
             assert_eq!(
-                black_search.play_vs_random(&black_win, model_player, &mut rng),
+                black_search
+                    .play_vs_random(&black_win, model_player, &mut rng)
+                    .unwrap(),
                 GameOutcome::Win(Player::Black)
             );
         }
 
         let draw_state = forced_cycle_state();
-        let draw_mcts = Mcts::with_params(ComputeDevice::Cpu, params);
-        let draw_search = draw_mcts.search();
+        let draw_mcts = Mcts::<1, 6>::with_params(ComputeDevice::Cpu, params);
+        let draw_model = draw_mcts.model.valid();
+        let draw_search = draw_mcts.search_with(&draw_model);
         for model_player in [Player::White, Player::Black] {
             assert_eq!(
-                draw_search.play_vs_random(&draw_state, model_player, &mut rng),
+                draw_search
+                    .play_vs_random(&draw_state, model_player, &mut rng)
+                    .unwrap(),
                 GameOutcome::Draw
             );
         }
@@ -3183,9 +3295,15 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let white_mcts = Mcts::with_params(ComputeDevice::Cpu, params.clone());
+        let white_mcts = Mcts::<1, 2>::with_params(ComputeDevice::Cpu, params.clone());
         assert_eq!(
-            white_mcts.search().eval_vs_random(&white_win, 6),
+            eval_vs_random(
+                white_mcts.search_config(),
+                &white_mcts.model.valid(),
+                &white_mcts.device,
+                &white_win,
+                6,
+            ),
             EvalStats {
                 wins: 3,
                 draws: 0,
@@ -3193,9 +3311,15 @@ mod tests {
             }
         );
 
-        let draw_mcts = Mcts::with_params(ComputeDevice::Cpu, params);
+        let draw_mcts = Mcts::<1, 6>::with_params(ComputeDevice::Cpu, params);
         assert_eq!(
-            draw_mcts.search().eval_vs_random(&forced_cycle_state(), 4),
+            eval_vs_random(
+                draw_mcts.search_config(),
+                &draw_mcts.model.valid(),
+                &draw_mcts.device,
+                &forced_cycle_state(),
+                4,
+            ),
             EvalStats {
                 wins: 0,
                 draws: 4,
@@ -3210,14 +3334,20 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let choice_mcts = Mcts::with_params(
+        let choice_mcts = Mcts::<2, 2>::with_params(
             ComputeDevice::Cpu,
             MctsParams {
                 num_rollouts_per_state: 20,
                 ..MctsParams::for_testing()
             },
         );
-        let stats = choice_mcts.search().eval_vs_random(&choice_state, 4);
+        let stats = eval_vs_random(
+            choice_mcts.search_config(),
+            &choice_mcts.model.valid(),
+            &choice_mcts.device,
+            &choice_state,
+            4,
+        );
         assert_eq!(stats.wins + stats.draws + stats.losses, 4);
         assert!(stats.wins >= 2);
     }
@@ -3288,10 +3418,16 @@ mod tests {
                 num_rollouts_per_state: 4,
                 ..MctsParams::for_testing()
             };
-            let mcts_a = Mcts::with_params(ComputeDevice::Cpu, params.clone());
-            let mcts_b = Mcts::with_params(ComputeDevice::Cpu, params);
+            let mcts_a = Mcts::<W, H>::with_params(ComputeDevice::Cpu, params.clone());
+            let mcts_b = Mcts::<W, H>::with_params(ComputeDevice::Cpu, params);
             let openings = vec![state; num_openings];
-            let stats = eval_match(&mcts_a.search(), &mcts_b.search(), &openings);
+            let stats = eval_match(
+                mcts_a.search_config(),
+                &mcts_a.model.valid(),
+                &mcts_b.model.valid(),
+                &mcts_a.device,
+                &openings,
+            );
             assert_eq!(
                 stats,
                 MatchStats {
@@ -3398,8 +3534,8 @@ mod tests {
         let device = Device::flex();
         let mcts_a = Mcts::<3, 3>::new(ComputeDevice::Cpu);
         let mcts_b = Mcts::<3, 3>::new(ComputeDevice::Cpu);
-        let (va, pa) = mcts_a.search().value_and_policy(&state);
-        let (vb, pb) = mcts_b.search().value_and_policy(&state);
+        let (va, pa) = mcts_a.with_search(|s| s.value_and_policy(&state).unwrap());
+        let (vb, pb) = mcts_b.with_search(|s| s.value_and_policy(&state).unwrap());
         assert_ne!(va, vb);
 
         let guard_a = TempFileGuard::new_bpk("match_model_a");
@@ -3409,29 +3545,22 @@ mod tests {
 
         let moves_idx = all_possible_moves_idx(3, 3);
         let num_moves = moves_idx.len();
-        let loaded_a = Arc::new(load_model::<3, 3>(&guard_a, num_moves, &device));
-        let loaded_b = Arc::new(load_model::<3, 3>(&guard_b, num_moves, &device));
+        let loaded_a = load_model::<3, 3>(&guard_a, num_moves, &device);
+        let loaded_b = load_model::<3, 3>(&guard_b, num_moves, &device);
 
-        let search_a = MctsSearch::<3, 3> {
+        let search_config = SearchConfig {
             all_possible_moves_idx: &moves_idx,
             exploration_factor: 1.0,
             num_rollouts_per_state: 4,
-            model: loaded_a,
-            device: &device,
         };
-        let search_b = MctsSearch::<3, 3> {
-            all_possible_moves_idx: &moves_idx,
-            exploration_factor: 1.0,
-            num_rollouts_per_state: 4,
-            model: loaded_b,
-            device: &device,
-        };
+        let search_a = MctsSearch::<3, 3>::direct(search_config, &loaded_a, &device);
+        let search_b = MctsSearch::<3, 3>::direct(search_config, &loaded_b, &device);
 
-        assert_eq!(search_a.value_and_policy(&state), (va, pa));
-        assert_eq!(search_b.value_and_policy(&state), (vb, pb));
+        assert_eq!(search_a.value_and_policy(&state), Ok((va, pa)));
+        assert_eq!(search_b.value_and_policy(&state), Ok((vb, pb)));
 
         let openings = generate_openings(&state, 2, 2, &mut StdRng::seed_from_u64(5));
-        let stats = eval_match(&search_a, &search_b, &openings);
+        let stats = eval_match(search_config, &loaded_a, &loaded_b, &device, &openings);
         assert_eq!(stats.games(), 4);
         assert_eq!(stats.as_white.games(), 2);
         assert_eq!(stats.as_black.games(), 2);
@@ -3485,7 +3614,7 @@ mod tests {
                     ..MctsParams::for_testing()
                 },
             );
-            let (v_orig, p_orig) = mcts.search().value_and_policy(&state);
+            let (v_orig, p_orig) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
 
             let guard = TempFileGuard::new_bpk("custom_arch_round_trip");
             let save_path = if use_no_ext {
@@ -3497,14 +3626,13 @@ mod tests {
 
             let loaded_model = load_model::<3, 3>(&save_path, num_moves, &device);
             assert_eq!(loaded_model.config(), config);
-            let loaded_search = MctsSearch::<3, 3> {
+            let search_config = SearchConfig {
                 all_possible_moves_idx: &moves_idx,
                 exploration_factor: 1.0,
                 num_rollouts_per_state: 4,
-                model: Arc::new(loaded_model),
-                device: &device,
             };
-            let (v_loaded, p_loaded) = loaded_search.value_and_policy(&state);
+            let loaded_search = MctsSearch::<3, 3>::direct(search_config, &loaded_model, &device);
+            let (v_loaded, p_loaded) = loaded_search.value_and_policy(&state).unwrap();
             assert_eq!(v_loaded, v_orig);
             assert_eq!(p_loaded, p_orig);
 
@@ -3518,7 +3646,7 @@ mod tests {
             );
             assert_eq!(matching_mcts.try_load_vars(&save_path), Ok(()));
             assert_eq!(
-                matching_mcts.search().value_and_policy(&state),
+                matching_mcts.with_search(|s| s.value_and_policy(&state).unwrap()),
                 (v_orig, p_orig)
             );
 
@@ -3532,7 +3660,7 @@ mod tests {
 
         // Pre-metadata BurnpackStore checkpoint (no fairy.* keys) loads via default 3x32 fallback.
         let default_mcts = Mcts::<3, 3>::new(ComputeDevice::Cpu);
-        let (v_def, p_def) = default_mcts.search().value_and_policy(&state);
+        let (v_def, p_def) = default_mcts.with_search(|s| s.value_and_policy(&state).unwrap());
         let raw_default_guard = TempFileGuard::new_bpk("pre_metadata_default");
         save_raw_model(&default_mcts.model.valid(), &raw_default_guard);
         assert_eq!(
@@ -3541,16 +3669,18 @@ mod tests {
         );
         let loaded_default = load_model::<3, 3>(&raw_default_guard, num_moves, &device);
         assert_eq!(loaded_default.config(), NNConfig::DEFAULT);
-        let loaded_default_search = MctsSearch::<3, 3> {
-            all_possible_moves_idx: &moves_idx,
-            exploration_factor: 1.0,
-            num_rollouts_per_state: 4,
-            model: Arc::new(loaded_default),
-            device: &device,
-        };
+        let loaded_default_search = MctsSearch::<3, 3>::direct(
+            SearchConfig {
+                all_possible_moves_idx: &moves_idx,
+                exploration_factor: 1.0,
+                num_rollouts_per_state: 4,
+            },
+            &loaded_default,
+            &device,
+        );
         assert_eq!(
             loaded_default_search.value_and_policy(&state),
-            (v_def, p_def)
+            Ok((v_def, p_def))
         );
 
         // Raw .bpk with extra res blocks (no metadata -> falls back to 3 blocks) is rejected by
@@ -3677,28 +3807,19 @@ mod tests {
         let guard_b = TempFileGuard::new_bpk("mixed_match_b");
         mcts_b.save_vars(&guard_b);
 
-        let loaded_a = Arc::new(load_model::<3, 3>(&guard_a, num_moves, &device));
-        let loaded_b = Arc::new(load_model::<3, 3>(&guard_b, num_moves, &device));
+        let loaded_a = load_model::<3, 3>(&guard_a, num_moves, &device);
+        let loaded_b = load_model::<3, 3>(&guard_b, num_moves, &device);
         assert_eq!(loaded_a.config(), NNConfig::DEFAULT);
         assert_eq!(loaded_b.config(), config_b);
 
-        let search_a = MctsSearch::<3, 3> {
+        let search_config = SearchConfig {
             all_possible_moves_idx: &moves_idx,
             exploration_factor: 1.0,
             num_rollouts_per_state: 4,
-            model: loaded_a,
-            device: &device,
-        };
-        let search_b = MctsSearch::<3, 3> {
-            all_possible_moves_idx: &moves_idx,
-            exploration_factor: 1.0,
-            num_rollouts_per_state: 4,
-            model: loaded_b,
-            device: &device,
         };
 
         let openings = generate_openings(&state, 2, 2, &mut StdRng::seed_from_u64(17));
-        let stats = eval_match(&search_a, &search_b, &openings);
+        let stats = eval_match(search_config, &loaded_a, &loaded_b, &device, &openings);
         assert_eq!(stats.games(), 4);
         assert_eq!(stats.as_white.games(), 2);
         assert_eq!(stats.as_black.games(), 2);
@@ -3775,7 +3896,7 @@ mod tests {
         let all_possible_moves_idx = all_possible_moves_idx(W as i8, H as i8);
         let num_moves = all_possible_moves_idx.len();
         let device = Device::flex();
-        let model = Arc::new(PolicyValueNet::new(W, H, num_moves, config, &device));
+        let model = Box::new(PolicyValueNet::new(W, H, num_moves, config, &device));
         NnPlayer {
             all_possible_moves_idx,
             exploration_factor: 1.0,
@@ -3980,5 +4101,213 @@ mod tests {
         let cpu_player =
             NnPlayer::<6, 6>::load(&cuda_ckpt, nz(2), 1.0, ComputeDevice::Cpu).unwrap();
         assert_eq!(cpu_player.config(), custom_config);
+    }
+
+    fn eval_batch_on_device<const W: usize, const H: usize>(
+        model: &PolicyValueNet,
+        device: &Device,
+        states: &[BoardState<W, H>],
+    ) -> Vec<EvalOutput> {
+        let xs = boards_to_tensor(states.iter().map(|s| (&s.board, s.player)), device);
+        let (pt, vt) = model.forward(xs);
+        let [v_batch] = vt.dims();
+        let [p_batch, num_moves] = pt.dims();
+        assert_eq!(v_batch, states.len());
+        assert_eq!(p_batch, states.len());
+        let values = vt.into_data().try_to_vec::<f32>().unwrap();
+        let logits = pt.into_data().try_to_vec::<f32>().unwrap();
+        values
+            .into_iter()
+            .zip(logits.chunks_exact(num_moves))
+            .map(|(value, row)| EvalOutput {
+                value,
+                policy_logits: row.to_vec(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_mcts_search_batched_matches_direct() {
+        use crate::batch_eval::{BatchQueue, DEFAULT_FLUSH_TIMEOUT};
+
+        let device = Device::flex();
+        let moves_idx = all_possible_moves_idx(3, 3);
+        let num_moves = moves_idx.len();
+        let tiny_config = NNConfig {
+            body_num_filters: nz(8),
+            body_num_res_blocks: 1,
+            value_head_num_filters: nz(2),
+            value_head_hidden_layer_size: nz(8),
+            policy_head_num_filters: nz(4),
+        };
+        let model_a = PolicyValueNet::new(3, 3, num_moves, tiny_config, &device);
+        let model_b = PolicyValueNet::new(3, 3, num_moves, tiny_config, &device);
+        let search_config = SearchConfig {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 12,
+        };
+        let state = BoardState {
+            board: BoardSquare::<3, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+
+        let direct_a = MctsSearch::direct(search_config, &model_a, &device);
+        let direct_b = MctsSearch::direct(search_config, &model_b, &device);
+        let direct_vp = direct_a.value_and_policy(&state).unwrap();
+        let mut direct_visited = FxHashSet::default();
+        let direct_best = direct_a
+            .search_best_move(&state, &mut direct_visited)
+            .unwrap()
+            .unwrap();
+        let direct_match = play_match_game(&direct_a, &direct_b, &state).unwrap();
+
+        // Single-worker batched search matches Direct identically on evaluation, search, and 2-model game.
+        let (mut server, mut workers) = BatchQueue::channel(2, 1, 4, DEFAULT_FLUSH_TIMEOUT);
+        let worker = workers.remove(0);
+        let (batched_vp, batched_best, batched_match) = std::thread::scope(|s| {
+            let handle = s.spawn(|| {
+                let worker = worker;
+                let search_a = MctsSearch::batched(search_config, &worker, 0);
+                let search_b = MctsSearch::batched(search_config, &worker, 1);
+                let vp = search_a.value_and_policy(&state).unwrap();
+                let mut visited = FxHashSet::default();
+                let best = search_a
+                    .search_best_move(&state, &mut visited)
+                    .unwrap()
+                    .unwrap();
+                let game = play_match_game(&search_a, &search_b, &state).unwrap();
+                (vp, best, game)
+            });
+
+            let models = [&model_a, &model_b];
+            server
+                .serve_all(|model_id, reqs| eval_batch_on_device(models[model_id], &device, reqs));
+            handle.join().unwrap()
+        });
+        assert_eq!(batched_vp, direct_vp);
+        assert_eq!(batched_best, direct_best);
+        assert_eq!(batched_match, direct_match);
+
+        // Multi-worker batched search forms real batches (>= 2) and agrees with Direct.
+        let (mut server, workers) = BatchQueue::channel(1, 4, 4, std::time::Duration::from_secs(5));
+        let mut max_batch_seen = 0usize;
+        let start_barrier = std::sync::Barrier::new(4);
+        let start_barrier_ref = &start_barrier;
+        let state_ref = &state;
+        let worker_results = std::thread::scope(|s| {
+            let handles: Vec<_> = workers
+                .into_iter()
+                .map(|worker| {
+                    s.spawn(move || {
+                        let search = MctsSearch::batched(search_config, &worker, 0);
+                        let mut visited = FxHashSet::default();
+                        start_barrier_ref.wait();
+                        search
+                            .search_best_move(state_ref, &mut visited)
+                            .unwrap()
+                            .unwrap()
+                    })
+                })
+                .collect();
+
+            server.serve_all(|model_id, reqs| {
+                assert_eq!(model_id, 0);
+                max_batch_seen = max_batch_seen.max(reqs.len());
+                eval_batch_on_device(&model_a, &device, reqs)
+            });
+
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            max_batch_seen >= 2,
+            "expected multi-worker batching, max batch size was {max_batch_seen}"
+        );
+        for res in worker_results {
+            assert_eq!(res.mv, direct_best.mv);
+            assert_eq!(res.visits, direct_best.visits);
+            assert_eq!(res.total_visits, direct_best.total_visits);
+            assert!((res.value - direct_best.value).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn test_mcts_search_stopped_propagates_and_restores_visited() {
+        use crate::batch_eval::{BatchQueue, DEFAULT_FLUSH_TIMEOUT};
+
+        let device = Device::flex();
+        let moves_idx = all_possible_moves_idx(3, 3);
+        let num_moves = moves_idx.len();
+        let tiny_config = NNConfig {
+            body_num_filters: nz(4),
+            body_num_res_blocks: 0,
+            value_head_num_filters: nz(2),
+            value_head_hidden_layer_size: nz(4),
+            policy_head_num_filters: nz(2),
+        };
+        let model = PolicyValueNet::new(3, 3, num_moves, tiny_config, &device);
+        let search_config = SearchConfig {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+        };
+        let state = BoardState {
+            board: BoardSquare::<3, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+
+        // Allow only the root create_node evaluation, then stop before the first rollout expands a child.
+        let (mut server, mut workers) = BatchQueue::channel(1, 1, 4, DEFAULT_FLUSH_TIMEOUT);
+        let worker = workers.remove(0);
+
+        std::thread::scope(|s| {
+            let handle = s.spawn(|| {
+                let worker = worker;
+                let search = MctsSearch::batched(search_config, &worker, 0);
+                let mut visited = FxHashSet::default();
+                let mut root = search.create_node(&state, &visited).unwrap();
+                assert_eq!(root.n(), 1);
+
+                // First rollout stops mid-expansion and must restore visited without updating root.
+                assert_eq!(
+                    search.perform_one_rollout(&mut root, &state, &mut visited),
+                    Err(Stopped)
+                );
+                assert!(visited.is_empty());
+                assert_eq!(root.n(), 1);
+
+                // All higher-level entry points propagate Err(Stopped).
+                assert_eq!(search.value_and_policy(&state), Err(Stopped));
+                assert_eq!(search.search_best_move(&state, &mut visited), Err(Stopped));
+                assert_eq!(search.select_best_move(&state, &mut visited), Err(Stopped));
+                assert!(matches!(search.get_examples(&state), Err(Stopped)));
+                let mut rng = StdRng::seed_from_u64(0);
+                assert_eq!(
+                    search.play_vs_random(&state, Player::White, &mut rng),
+                    Err(Stopped)
+                );
+                assert_eq!(play_match_game(&search, &search, &state), Err(Stopped));
+            });
+
+            let served = std::cell::Cell::new(0usize);
+            server.serve_until(
+                || served.get() >= 1,
+                |_, reqs| {
+                    served.set(served.get() + 1);
+                    eval_batch_on_device(&model, &device, reqs)
+                },
+            );
+            server.close();
+            handle.join().unwrap();
+        });
     }
 }
