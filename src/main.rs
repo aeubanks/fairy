@@ -488,6 +488,21 @@ enum Command {
         num_games_per_epoch: usize,
         #[arg(long, default_value = "100")]
         num_rollouts_per_state: usize,
+        #[arg(long, default_value_t = nn_ai::DEFAULT_BATCH_SIZE)]
+        batch_size: NonZeroUsize,
+        #[arg(long, default_value_t = nn_ai::DEFAULT_TRAINING_STEPS_PER_EPOCH)]
+        training_steps_per_epoch: NonZeroUsize,
+        #[arg(
+            long,
+            default_value_t = nn_ai::DEFAULT_INFERENCE_BATCH_SIZE,
+            help = "Max batch size for GPU leaf inference"
+        )]
+        inference_batch_size: NonZeroUsize,
+        #[arg(
+            long,
+            help = "Number of concurrent self-play workers [default: CPU cores - 1 on cpu, 2*inference-batch-size on cuda]"
+        )]
+        num_workers: Option<NonZeroUsize>,
         #[arg(
             long,
             default_value_t = ComputeDevice::Cpu,
@@ -580,9 +595,13 @@ fn main() -> std::io::Result<()> {
             exploration_factor,
             num_games_per_epoch,
             num_rollouts_per_state,
+            batch_size,
+            training_steps_per_epoch,
+            inference_batch_size,
+            num_workers,
             device,
             nn,
-        } => nn_ai::train_ai(
+        } => nn_ai::train_ai(nn_ai::TrainAiConfig {
             load_vars_path,
             save_vars_path,
             stats_path,
@@ -591,9 +610,13 @@ fn main() -> std::io::Result<()> {
             exploration_factor,
             num_games_per_epoch,
             num_rollouts_per_state,
-            nn.to_overrides(),
+            batch_size,
+            training_steps_per_epoch,
+            inference_batch_size,
+            num_workers,
+            nn_config_overrides: nn.to_overrides(),
             device,
-        ),
+        }),
         NnMatch {
             model_a,
             model_b,
@@ -626,6 +649,76 @@ fn main() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_nn_ai_cli_parsing() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(["fairy", "nn-ai"].into_iter().chain(extra.iter().copied()))
+        };
+
+        let Command::NnAi {
+            batch_size,
+            training_steps_per_epoch,
+            inference_batch_size,
+            num_workers,
+            device,
+            ..
+        } = parse(&[]).unwrap().command
+        else {
+            panic!("expected NnAi command");
+        };
+        assert_eq!(batch_size, nn_ai::DEFAULT_BATCH_SIZE);
+        assert_eq!(
+            training_steps_per_epoch,
+            nn_ai::DEFAULT_TRAINING_STEPS_PER_EPOCH
+        );
+        assert_eq!(inference_batch_size, nn_ai::DEFAULT_INFERENCE_BATCH_SIZE);
+        assert_eq!(num_workers, None);
+        assert_eq!(device, ComputeDevice::Cpu);
+
+        let Command::NnAi {
+            batch_size,
+            training_steps_per_epoch,
+            inference_batch_size,
+            num_workers,
+            device,
+            ..
+        } = parse(&[
+            "--batch-size",
+            "32",
+            "--training-steps-per-epoch",
+            "16",
+            "--inference-batch-size",
+            "64",
+            "--num-workers",
+            "8",
+            "--device",
+            "cuda:1",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected NnAi command");
+        };
+        assert_eq!(batch_size.get(), 32);
+        assert_eq!(training_steps_per_epoch.get(), 16);
+        assert_eq!(inference_batch_size.get(), 64);
+        assert_eq!(num_workers.map(NonZeroUsize::get), Some(8));
+        assert_eq!(device, ComputeDevice::Cuda(1));
+
+        for invalid in [
+            &["--batch-size", "0"][..],
+            &["--batch-size=-1"],
+            &["--training-steps-per-epoch", "0"],
+            &["--training-steps-per-epoch=-1"],
+            &["--inference-batch-size", "0"],
+            &["--inference-batch-size=-1"],
+            &["--num-workers", "0"],
+            &["--num-workers=-1"],
+        ] {
+            assert!(parse(invalid).is_err(), "expected failure for {invalid:?}");
+        }
+    }
 
     #[test]
     fn test_nn_match_cli_parsing() {

@@ -198,12 +198,10 @@ pub(crate) struct BatchServer<Req, Resp> {
 }
 
 impl<Req, Resp> BatchServer<Req, Resp> {
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn close(&self) {
         self.queue.close();
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn worker_panicked(&self) -> bool {
         self.queue
             .state
@@ -365,7 +363,6 @@ impl<Req, Resp> BatchWorker<Req, Resp> {
         self.reply.wait()
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn notify_server(&self) {
         self.queue.notify_server();
     }

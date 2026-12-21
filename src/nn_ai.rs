@@ -455,6 +455,8 @@ struct MctsParams {
     num_games_per_epoch: usize,
     batch_size: usize,
     training_steps_per_epoch: usize,
+    inference_batch_size: NonZeroUsize,
+    num_workers: Option<NonZeroUsize>,
     nn_config: NNConfig,
 }
 
@@ -465,8 +467,10 @@ impl Default for MctsParams {
             learning_rate: 0.001,
             num_games_per_epoch: 20,
             num_rollouts_per_state: 50,
-            batch_size: 64,
-            training_steps_per_epoch: 64,
+            batch_size: DEFAULT_BATCH_SIZE.get(),
+            training_steps_per_epoch: DEFAULT_TRAINING_STEPS_PER_EPOCH.get(),
+            inference_batch_size: DEFAULT_INFERENCE_BATCH_SIZE,
+            num_workers: None,
             nn_config: NNConfig::default(),
         }
     }
@@ -482,6 +486,8 @@ impl MctsParams {
             num_rollouts_per_state: 10,
             batch_size: 4,
             training_steps_per_epoch: 2,
+            inference_batch_size: DEFAULT_INFERENCE_BATCH_SIZE,
+            num_workers: None,
             nn_config: NNConfig::default(),
         }
     }
@@ -495,9 +501,12 @@ struct Mcts<const W: usize, const H: usize> {
     num_games_per_epoch: usize,
     batch_size: usize,
     training_steps_per_epoch: usize,
+    inference_batch_size: NonZeroUsize,
+    num_workers: Option<NonZeroUsize>,
     model: PolicyValueNet,
     optim: ModuleOptimizer,
     device: Device,
+    compute_device: ComputeDevice,
 }
 
 const MAX_DEPTH: usize = 200;
@@ -508,6 +517,8 @@ const TEMPERATURE_DROP_PLY: usize = 12;
 const CHECKPOINT_INTERVAL_EPOCHS: usize = 5;
 const EVAL_INTERVAL_EPOCHS: usize = 10;
 const EVAL_GAMES: usize = 20;
+pub const DEFAULT_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+pub const DEFAULT_TRAINING_STEPS_PER_EPOCH: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 pub const DEFAULT_INFERENCE_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 
 fn resolve_burnpack_path(path: &Path) -> PathBuf {
@@ -672,9 +683,12 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             num_rollouts_per_state: params.num_rollouts_per_state,
             batch_size: params.batch_size,
             training_steps_per_epoch: params.training_steps_per_epoch,
+            inference_batch_size: params.inference_batch_size,
+            num_workers: params.num_workers,
             model,
             optim,
             device,
+            compute_device,
         }
     }
 
@@ -1456,11 +1470,60 @@ impl TrainingRunSummary {
     }
 }
 
-fn encode_training_batch<const W: usize, const H: usize>(
+struct EpochModel<'a, const W: usize, const H: usize> {
+    model: &'a PolicyValueNet,
+    search_config: SearchConfig<'a>,
+    device: &'a Device,
+    eval_exec: EvalExecution,
+}
+
+impl<const W: usize, const H: usize> EpochModel<'_, W, H> {
+    fn save_vars(&self, path: impl AsRef<Path>) {
+        save_model(self.model, path);
+    }
+
+    fn eval_vs_random(&self, starting_state: &BoardState<W, H>, num_games: usize) -> EvalStats {
+        eval_vs_random(
+            self.search_config,
+            self.model,
+            self.device,
+            self.eval_exec,
+            starting_state,
+            num_games,
+        )
+    }
+}
+
+struct EncodedBatchHost<const W: usize, const H: usize> {
+    states: Vec<BoardState<W, H>>,
+    vs: Vec<f32>,
+    ps: Vec<f32>,
+    num_moves: usize,
+}
+
+impl<const W: usize, const H: usize> EncodedBatchHost<W, H> {
+    fn into_tensors(self, train_device: &Device) -> (usize, Tensor<4>, Tensor<1>, Tensor<2>) {
+        let num_examples = self.states.len();
+        let boards = boards_to_tensor(
+            self.states.iter().map(|s| (&s.board, s.player)),
+            train_device,
+        );
+        (
+            num_examples,
+            boards,
+            Tensor::from_data(TensorData::new(self.vs, [num_examples]), train_device),
+            Tensor::from_data(
+                TensorData::new(self.ps, [num_examples, self.num_moves]),
+                train_device,
+            ),
+        )
+    }
+}
+
+fn encode_training_batch_host<const W: usize, const H: usize>(
     examples: &[&MctsExample<W, H>],
     all_possible_moves_idx: &FxHashMap<Move, usize>,
-    train_device: &Device,
-) -> (Tensor<4>, Tensor<1>, Tensor<2>) {
+) -> EncodedBatchHost<W, H> {
     #[cfg(debug_assertions)]
     for e in examples {
         assert!(e.reward.is_finite());
@@ -1468,13 +1531,10 @@ fn encode_training_batch<const W: usize, const H: usize>(
             assert!(p.is_finite());
         }
     }
-    let boards = boards_to_tensor(
-        examples.iter().map(|e| (&e.state.board, e.state.player)),
-        train_device,
-    );
 
     let num_examples = examples.len();
     let num_moves = all_possible_moves_idx.len();
+    let states = examples.iter().map(|e| e.state.clone()).collect();
     let vs: Vec<f32> = examples.iter().map(|e| e.reward).collect();
     let mut ps = vec![0.0f32; num_examples * num_moves];
     for (i, e) in examples.iter().enumerate() {
@@ -1485,17 +1545,79 @@ fn encode_training_batch<const W: usize, const H: usize>(
         }
     }
 
-    (
-        boards,
-        Tensor::from_data(TensorData::new(vs, [num_examples]), train_device),
-        Tensor::from_data(TensorData::new(ps, [num_examples, num_moves]), train_device),
-    )
+    EncodedBatchHost {
+        states,
+        vs,
+        ps,
+        num_moves,
+    }
+}
+
+#[cfg(test)]
+fn encode_training_batch<const W: usize, const H: usize>(
+    examples: &[&MctsExample<W, H>],
+    all_possible_moves_idx: &FxHashMap<Move, usize>,
+    train_device: &Device,
+) -> (Tensor<4>, Tensor<1>, Tensor<2>) {
+    let (_, boards, vs, ps) =
+        encode_training_batch_host(examples, all_possible_moves_idx).into_tensors(train_device);
+    (boards, vs, ps)
+}
+
+fn sample_training_batch<const W: usize, const H: usize>(
+    replay: &Mutex<SharedReplay<'_, W, H>>,
+    batch_size: usize,
+    all_possible_moves_idx: &FxHashMap<Move, usize>,
+    train_device: &Device,
+    rng: &mut impl Rng,
+) -> (usize, Tensor<4>, Tensor<1>, Tensor<2>) {
+    let host_batch = {
+        let state = replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let batch = state.buffer.sample_batch(batch_size, rng);
+        encode_training_batch_host(&batch, all_possible_moves_idx)
+    };
+    host_batch.into_tensors(train_device)
 }
 
 struct TrainingStepStats {
     samples_trained: usize,
     value_loss: f64,
     policy_loss: f64,
+}
+
+impl TrainingStats {
+    fn from_epoch(
+        pending: PendingEpochGames,
+        training_steps: usize,
+        step_stats: TrainingStepStats,
+    ) -> Self {
+        Self {
+            white_wins: pending.white_wins,
+            black_wins: pending.black_wins,
+            draws: pending.draws,
+            positions_generated: pending.positions_generated,
+            training_steps,
+            samples_trained: step_stats.samples_trained,
+            value_loss: step_stats.value_loss,
+            policy_loss: step_stats.policy_loss,
+        }
+    }
+}
+
+fn join_worker_handles(handles: Vec<std::thread::ScopedJoinHandle<'_, ()>>) {
+    let mut first_panic = None;
+    for handle in handles {
+        if let Err(payload) = handle.join() {
+            if first_panic.is_none() {
+                first_panic = Some(payload);
+            }
+        }
+    }
+    if let Some(payload) = first_panic {
+        std::panic::resume_unwind(payload);
+    }
 }
 
 fn run_training_steps(
@@ -1506,8 +1628,8 @@ fn run_training_steps(
     mut sample_encoded_batch: impl FnMut() -> (usize, Tensor<4>, Tensor<1>, Tensor<2>),
 ) -> (PolicyValueNet, TrainingStepStats) {
     assert!(training_steps > 0, "training steps must be positive");
-    let mut total_value_loss = 0.0;
-    let mut total_policy_loss = 0.0;
+    let mut value_loss_sum: Option<Tensor<1>> = None;
+    let mut policy_loss_sum: Option<Tensor<1>> = None;
     let mut samples_trained = 0;
     for _ in 0..training_steps {
         let (batch_len, xs, target_vs, target_ps) = sample_encoded_batch();
@@ -1518,8 +1640,16 @@ fn run_training_steps(
         let ps_loss = -(target_ps * activation::log_softmax(ps, 1))
             .sum_dim(1)
             .mean();
-        total_value_loss += vs_loss.clone().into_scalar::<f32>() as f64;
-        total_policy_loss += ps_loss.clone().into_scalar::<f32>() as f64;
+        let vs_detached = vs_loss.clone().detach();
+        let ps_detached = ps_loss.clone().detach();
+        value_loss_sum = Some(match value_loss_sum {
+            Some(acc) => acc + vs_detached,
+            None => vs_detached,
+        });
+        policy_loss_sum = Some(match policy_loss_sum {
+            Some(acc) => acc + ps_detached,
+            None => ps_detached,
+        });
 
         let loss = vs_loss + ps_loss;
         let grads = loss.backward();
@@ -1528,6 +1658,8 @@ fn run_training_steps(
     }
 
     let steps = training_steps as f64;
+    let total_value_loss = value_loss_sum.unwrap().into_scalar::<f32>() as f64;
+    let total_policy_loss = policy_loss_sum.unwrap().into_scalar::<f32>() as f64;
     (
         model,
         TrainingStepStats {
@@ -1630,7 +1762,37 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         starting_state: &BoardState<W, H>,
         replay_buffer: &mut ReplayBuffer<W, H>,
         epochs: usize,
-        mut on_epoch: impl FnMut(usize, &TrainingStats, &PolicyValueNet, SearchConfig<'_>, &Device),
+        on_epoch: impl FnMut(usize, &TrainingStats, &EpochModel<'_, W, H>),
+    ) -> Self {
+        match EvalExecution::for_device(
+            self.compute_device,
+            self.inference_batch_size,
+            self.num_workers,
+        ) {
+            EvalExecution::Direct { num_workers } => {
+                self.train_epochs_cpu(starting_state, replay_buffer, epochs, num_workers, on_epoch)
+            }
+            EvalExecution::Batched {
+                inference_batch_size,
+                num_workers,
+            } => self.train_epochs_batched(
+                starting_state,
+                replay_buffer,
+                epochs,
+                inference_batch_size,
+                num_workers,
+                on_epoch,
+            ),
+        }
+    }
+
+    fn train_epochs_cpu(
+        self,
+        starting_state: &BoardState<W, H>,
+        replay_buffer: &mut ReplayBuffer<W, H>,
+        epochs: usize,
+        num_workers: Option<NonZeroUsize>,
+        mut on_epoch: impl FnMut(usize, &TrainingStats, &EpochModel<'_, W, H>),
     ) -> Self {
         if epochs == 0 {
             return self;
@@ -1644,9 +1806,12 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             num_games_per_epoch,
             batch_size,
             training_steps_per_epoch,
+            inference_batch_size,
+            num_workers: stored_num_workers,
             mut model,
             mut optim,
             device,
+            compute_device,
         } = self;
 
         let search_config = SearchConfig {
@@ -1654,12 +1819,17 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             exploration_factor,
             num_rollouts_per_state,
         };
+        let eval_exec = EvalExecution::Direct { num_workers };
 
-        let num_workers = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .saturating_sub(1)
-            .max(1)
+        let worker_count = num_workers
+            .map(NonZeroUsize::get)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(usize::from)
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+                    .max(1)
+            })
             .min(epochs.saturating_mul(num_games_per_epoch));
 
         let replay = Mutex::new(SharedReplay {
@@ -1674,7 +1844,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
 
         let model = std::thread::scope(|s| {
             let stop_guard = StopGuard(&stop);
-            let handles: Vec<_> = (0..num_workers)
+            let handles: Vec<_> = (0..worker_count)
                 .map(|_| {
                     s.spawn(|| {
                         let _worker_guard = WorkerGuard {
@@ -1740,14 +1910,13 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                     learning_rate,
                     training_steps_per_epoch,
                     || {
-                        let state = replay
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let batch = state.buffer.sample_batch(batch_size, &mut rng);
-                        let batch_len = batch.len();
-                        let (xs, target_vs, target_ps) =
-                            encode_training_batch(&batch, &all_possible_moves_idx, &train_device);
-                        (batch_len, xs, target_vs, target_ps)
+                        sample_training_batch(
+                            &replay,
+                            batch_size,
+                            &all_possible_moves_idx,
+                            &train_device,
+                            &mut rng,
+                        )
                     },
                 );
                 model = updated_model;
@@ -1755,31 +1924,19 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                 let valid_model = Arc::new(model.valid());
                 *latest_model.write().unwrap() = Arc::clone(&valid_model);
 
-                let stats = TrainingStats {
-                    white_wins: pending.white_wins,
-                    black_wins: pending.black_wins,
-                    draws: pending.draws,
-                    positions_generated: pending.positions_generated,
-                    training_steps: training_steps_per_epoch,
-                    samples_trained: step_stats.samples_trained,
-                    value_loss: step_stats.value_loss,
-                    policy_loss: step_stats.policy_loss,
+                let stats =
+                    TrainingStats::from_epoch(pending, training_steps_per_epoch, step_stats);
+                let epoch_model = EpochModel {
+                    model: &valid_model,
+                    search_config,
+                    device: &device,
+                    eval_exec,
                 };
-                on_epoch(epoch, &stats, &valid_model, search_config, &device);
+                on_epoch(epoch, &stats, &epoch_model);
             }
 
             drop(stop_guard);
-            let mut first_panic = None;
-            for handle in handles {
-                if let Err(payload) = handle.join() {
-                    if first_panic.is_none() {
-                        first_panic = Some(payload);
-                    }
-                }
-            }
-            if let Some(payload) = first_panic {
-                std::panic::resume_unwind(payload);
-            }
+            join_worker_handles(handles);
             model
         });
 
@@ -1791,9 +1948,216 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             num_games_per_epoch,
             batch_size,
             training_steps_per_epoch,
+            inference_batch_size,
+            num_workers: stored_num_workers,
             model,
             optim,
             device,
+            compute_device,
+        }
+    }
+
+    fn train_epochs_batched(
+        self,
+        starting_state: &BoardState<W, H>,
+        replay_buffer: &mut ReplayBuffer<W, H>,
+        epochs: usize,
+        inference_batch_size: NonZeroUsize,
+        num_workers: NonZeroUsize,
+        mut on_epoch: impl FnMut(usize, &TrainingStats, &EpochModel<'_, W, H>),
+    ) -> Self {
+        if epochs == 0 {
+            return self;
+        }
+
+        let Self {
+            all_possible_moves_idx,
+            exploration_factor,
+            learning_rate,
+            num_rollouts_per_state,
+            num_games_per_epoch,
+            batch_size,
+            training_steps_per_epoch,
+            inference_batch_size: stored_inference_batch_size,
+            num_workers: stored_num_workers,
+            mut model,
+            mut optim,
+            device,
+            compute_device,
+        } = self;
+
+        let search_config = SearchConfig {
+            all_possible_moves_idx: &all_possible_moves_idx,
+            exploration_factor,
+            num_rollouts_per_state,
+        };
+        let eval_exec = EvalExecution::Batched {
+            inference_batch_size,
+            num_workers,
+        };
+        let worker_count = num_workers
+            .get()
+            .min(epochs.saturating_mul(num_games_per_epoch));
+
+        let replay = Mutex::new(SharedReplay {
+            buffer: replay_buffer,
+            pending: PendingEpochGames::default(),
+            worker_panicked: false,
+        });
+        let stop = AtomicBool::new(false);
+        let train_device = device.clone().autodiff();
+
+        let model = std::thread::scope(|s| {
+            // Owned inside the scope before spawning workers so any panic (including thread spawn,
+            // training, or `on_epoch`) sets `stop` and closes the batch queue before
+            // `std::thread::scope` joins worker threads.
+            let (mut server, workers) = BatchQueue::channel(
+                1,
+                worker_count,
+                inference_batch_size.get(),
+                DEFAULT_FLUSH_TIMEOUT,
+            );
+            let stop_guard = StopGuard(&stop);
+            let handles: Vec<_> = workers
+                .into_iter()
+                .map(|worker| {
+                    let replay = &replay;
+                    let stop = &stop;
+                    s.spawn(move || {
+                        while !stop.load(Ordering::Acquire) {
+                            let search = MctsSearch::batched(search_config, &worker, 0);
+                            let Ok(game) = search.get_examples(starting_state) else {
+                                break;
+                            };
+
+                            let should_stop = {
+                                let mut state = replay
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                if stop.load(Ordering::Acquire) {
+                                    true
+                                } else {
+                                    let num_examples = game.examples.len();
+                                    state.buffer.push(game.examples);
+                                    state.pending.record(game.outcome, num_examples);
+                                    false
+                                }
+                            };
+                            if should_stop {
+                                break;
+                            }
+                            worker.notify_server();
+                        }
+                    })
+                })
+                .collect();
+
+            let mut rng = thread_rng();
+            let mut valid_model = Some(model.valid());
+
+            for epoch in 0..epochs {
+                {
+                    let eval_model = valid_model
+                        .as_ref()
+                        .expect("valid_model must be populated at epoch start");
+                    server.serve_until(
+                        || {
+                            let state = replay
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            state.pending.num_games() >= num_games_per_epoch
+                        },
+                        |_model_id, reqs| eval_batch_on_device(eval_model, &device, reqs),
+                    );
+                }
+                // Drop the inference copy before training to avoid retaining duplicate GPU weights.
+                valid_model = None;
+
+                if server.worker_panicked() {
+                    break;
+                }
+
+                let pending = {
+                    let mut state = replay
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let pending = std::mem::take(&mut state.pending);
+                    assert!(
+                        pending.num_games() >= num_games_per_epoch,
+                        "self-play ended early with {} games (expected at least {})",
+                        pending.num_games(),
+                        num_games_per_epoch
+                    );
+                    assert!(
+                        !state.buffer.is_empty(),
+                        "replay buffer is empty after self-play"
+                    );
+                    assert!(
+                        pending.positions_generated > 0,
+                        "epoch generated zero positions"
+                    );
+                    if epoch + 1 == epochs {
+                        stop.store(true, Ordering::Release);
+                    }
+                    pending
+                };
+                if epoch + 1 == epochs {
+                    server.close();
+                }
+
+                let (updated_model, step_stats) = run_training_steps(
+                    model,
+                    &mut optim,
+                    learning_rate,
+                    training_steps_per_epoch,
+                    || {
+                        sample_training_batch(
+                            &replay,
+                            batch_size,
+                            &all_possible_moves_idx,
+                            &train_device,
+                            &mut rng,
+                        )
+                    },
+                );
+                model = updated_model;
+
+                let refreshed = model.valid();
+                let stats =
+                    TrainingStats::from_epoch(pending, training_steps_per_epoch, step_stats);
+                let epoch_model = EpochModel {
+                    model: &refreshed,
+                    search_config,
+                    device: &device,
+                    eval_exec,
+                };
+                on_epoch(epoch, &stats, &epoch_model);
+
+                if epoch + 1 < epochs {
+                    valid_model = Some(refreshed);
+                }
+            }
+
+            drop(stop_guard);
+            drop(server);
+            join_worker_handles(handles);
+            model
+        });
+
+        Self {
+            all_possible_moves_idx,
+            exploration_factor,
+            learning_rate,
+            num_rollouts_per_state,
+            num_games_per_epoch,
+            batch_size,
+            training_steps_per_epoch,
+            inference_batch_size: stored_inference_batch_size,
+            num_workers: stored_num_workers,
+            model,
+            optim,
+            device,
+            compute_device,
         }
     }
 }
@@ -1811,18 +2175,41 @@ fn checkpoint_path(base: &Path, epoch: usize) -> PathBuf {
     base.with_file_name(name)
 }
 
-pub fn train_ai(
-    load_vars_path: Option<PathBuf>,
-    save_vars_path: Option<PathBuf>,
-    stats_path: Option<PathBuf>,
-    epochs: usize,
-    learning_rate: f64,
-    exploration_factor: f32,
-    num_games_per_epoch: usize,
-    num_rollouts_per_state: usize,
-    nn_config_overrides: NNConfigOverrides,
-    compute_device: ComputeDevice,
-) {
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrainAiConfig {
+    pub load_vars_path: Option<PathBuf>,
+    pub save_vars_path: Option<PathBuf>,
+    pub stats_path: Option<PathBuf>,
+    pub epochs: usize,
+    pub learning_rate: f64,
+    pub exploration_factor: f32,
+    pub num_games_per_epoch: usize,
+    pub num_rollouts_per_state: usize,
+    pub batch_size: NonZeroUsize,
+    pub training_steps_per_epoch: NonZeroUsize,
+    pub inference_batch_size: NonZeroUsize,
+    pub num_workers: Option<NonZeroUsize>,
+    pub nn_config_overrides: NNConfigOverrides,
+    pub device: ComputeDevice,
+}
+
+pub fn train_ai(config: TrainAiConfig) {
+    let TrainAiConfig {
+        load_vars_path,
+        save_vars_path,
+        stats_path,
+        epochs,
+        learning_rate,
+        exploration_factor,
+        num_games_per_epoch,
+        num_rollouts_per_state,
+        batch_size,
+        training_steps_per_epoch,
+        inference_batch_size,
+        num_workers,
+        nn_config_overrides,
+        device: compute_device,
+    } = config;
     let nn_config = resolve_train_nn_config(load_vars_path.as_deref(), nn_config_overrides)
         .unwrap_or_else(|err| panic!("{err}"));
     info!("device: {compute_device}");
@@ -1847,8 +2234,11 @@ pub fn train_ai(
         learning_rate,
         num_games_per_epoch,
         num_rollouts_per_state,
+        batch_size: batch_size.get(),
+        training_steps_per_epoch: training_steps_per_epoch.get(),
+        inference_batch_size,
+        num_workers,
         nn_config,
-        ..MctsParams::default()
     };
     let mut mcts = Mcts::with_params(compute_device, params);
     if let Some(load) = &load_vars_path {
@@ -1857,14 +2247,13 @@ pub fn train_ai(
     }
     let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
     let mut run_summary = TrainingRunSummary::default();
-    let eval_exec = EvalExecution::for_device(compute_device, DEFAULT_INFERENCE_BATCH_SIZE, None);
     let train_timer = Timer::new();
     let mut epoch_timer = Timer::new();
     mcts = mcts.train_epochs(
         &state,
         &mut replay_buffer,
         epochs,
-        |epoch, stats, model, search_config, device| {
+        |epoch, stats, epoch_model| {
             info!("-- epoch {epoch}/{epochs}");
             run_summary.record_epoch(stats);
 
@@ -1896,19 +2285,18 @@ pub fn train_ai(
 
             if let Some(save) = &save_vars_path {
                 info!("saving weights to {save:?}");
-                save_model(model, save);
+                epoch_model.save_vars(save);
                 if epoch.is_multiple_of(CHECKPOINT_INTERVAL_EPOCHS) {
                     let checkpoint = checkpoint_path(save, epoch);
                     info!("saving checkpoint to {checkpoint:?}");
-                    save_model(model, &checkpoint);
+                    epoch_model.save_vars(&checkpoint);
                 }
             }
             let elapsed = std::mem::replace(&mut epoch_timer, Timer::new()).elapsed();
             info!("epoch {epoch} took {elapsed:?}");
 
             if epoch.is_multiple_of(EVAL_INTERVAL_EPOCHS) {
-                let eval =
-                    eval_vs_random(search_config, model, device, eval_exec, &state, EVAL_GAMES);
+                let eval = epoch_model.eval_vs_random(&state, EVAL_GAMES);
                 info!(
                     "eval vs random ({} games): W={} D={} L={} score={:.3}",
                     eval.games(),
@@ -2540,12 +2928,11 @@ mod tests {
         replay_buffer: &mut ReplayBuffer<W, H>,
     ) -> (Mcts<W, H>, TrainingStats) {
         let mut recorded = None;
-        let trained =
-            mcts.train_epochs(starting_state, replay_buffer, 1, |epoch, stats, _, _, _| {
-                assert_eq!(epoch, 0);
-                assert!(recorded.is_none());
-                recorded = Some(stats.clone());
-            });
+        let trained = mcts.train_epochs(starting_state, replay_buffer, 1, |epoch, stats, _| {
+            assert_eq!(epoch, 0);
+            assert!(recorded.is_none());
+            recorded = Some(stats.clone());
+        });
         (trained, recorded.expect("expected on_epoch callback"))
     }
 
@@ -2714,7 +3101,13 @@ mod tests {
         let draw_state = forced_cycle_state();
         let mut draw_buf = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
         let (_, draw_stats) = train_one_epoch(
-            Mcts::with_params(ComputeDevice::Cpu, params),
+            Mcts::with_params(
+                ComputeDevice::Cpu,
+                MctsParams {
+                    num_workers: Some(nz(2)),
+                    ..params
+                },
+            ),
             &draw_state,
             &mut draw_buf,
         );
@@ -2793,7 +3186,7 @@ mod tests {
         let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
 
         let mut called = 0;
-        let mcts = mcts.train_epochs(&state, &mut replay_buffer, 0, |_, _, _, _, _| {
+        let mcts = mcts.train_epochs(&state, &mut replay_buffer, 0, |_, _, _| {
             called += 1;
         });
         assert_eq!(called, 0);
@@ -2806,7 +3199,7 @@ mod tests {
 
         let mut seen_epochs = Vec::new();
         let mut total_positions = 0;
-        let trained = mcts.train_epochs(&state, &mut replay_buffer, 3, |epoch, stats, _, _, _| {
+        let trained = mcts.train_epochs(&state, &mut replay_buffer, 3, |epoch, stats, _| {
             seen_epochs.push(epoch);
             assert_eq!(stats.white_wins, 0);
             assert!(stats.black_wins >= 2);
@@ -2841,7 +3234,7 @@ mod tests {
         let mut replay_buffer = ReplayBuffer::new(256);
 
         let trainer_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = mcts.train_epochs(&state, &mut replay_buffer, 3, |epoch, _, _, _, _| {
+            let _ = mcts.train_epochs(&state, &mut replay_buffer, 3, |epoch, _, _| {
                 if epoch == 0 {
                     panic!("simulated callback panic");
                 }
@@ -2943,8 +3336,8 @@ mod tests {
         let mut replay_buffer = ReplayBuffer::new(256);
 
         let search_guard = TempFileGuard::new_bpk("mcts_search_save_load_after_train");
-        let trained = mcts.train_epochs(&state, &mut replay_buffer, 1, |_, _, model, _, _| {
-            save_model(model, &search_guard);
+        let trained = mcts.train_epochs(&state, &mut replay_buffer, 1, |_, _, epoch_model| {
+            epoch_model.save_vars(&search_guard);
         });
 
         let guard = TempFileGuard::new_bpk("mcts_save_load_after_train");
@@ -4807,6 +5200,242 @@ mod tests {
                 num_workers: nz(4),
             },
             3,
+        );
+    }
+
+    #[test]
+    fn test_train_epochs_batched_zero_and_multi_epoch() {
+        let state = opposing_kings_state::<1, 3>();
+        let params = MctsParams {
+            num_games_per_epoch: 2,
+            num_rollouts_per_state: 4,
+            batch_size: 4,
+            training_steps_per_epoch: 2,
+            inference_batch_size: nz(2),
+            num_workers: Some(nz(4)),
+            nn_config: tiny_nn_config(6, 0),
+            ..MctsParams::for_testing()
+        };
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
+        let (before_v, _) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
+        let mut replay_buffer = ReplayBuffer::new(256);
+
+        // Zero-epoch no-op leaves buffer, optimizer, and weights untouched.
+        let mut called = 0;
+        let mcts =
+            mcts.train_epochs_batched(&state, &mut replay_buffer, 0, nz(2), nz(4), |_, _, _| {
+                called += 1;
+            });
+        assert_eq!(called, 0);
+        assert!(replay_buffer.is_empty());
+        assert!(mcts.optim.to_record().is_empty());
+        assert_eq!(
+            mcts.with_search(|s| s.value_and_policy(&state).unwrap()).0,
+            before_v
+        );
+
+        // Multi-epoch batched training with save_vars + batched eval_vs_random inside on_epoch
+        // on both a mid-training epoch (workers paused) and the final epoch (workers closed).
+        let ckpt_guard = TempFileGuard::new_bpk("train_epochs_batched_ckpt");
+        let mut seen_epochs = Vec::new();
+        let mut total_positions = 0;
+        let trained = mcts.train_epochs_batched(
+            &state,
+            &mut replay_buffer,
+            3,
+            nz(2),
+            nz(4),
+            |epoch, stats, epoch_model| {
+                seen_epochs.push(epoch);
+                assert_eq!(stats.white_wins, 0);
+                assert!(stats.black_wins >= 2);
+                assert_eq!(stats.draws, 0);
+                assert_eq!(stats.num_games(), stats.black_wins);
+                assert_eq!(stats.positions_generated, stats.num_games() * 2);
+                assert_eq!(stats.avg_game_length(), 2.0);
+                assert_eq!(stats.training_steps, 2);
+                assert!(stats.value_loss.is_finite());
+                assert!(stats.policy_loss.is_finite());
+                total_positions += stats.positions_generated;
+
+                if epoch >= 1 {
+                    epoch_model.save_vars(&ckpt_guard);
+                    assert_eq!(
+                        epoch_model.eval_vs_random(&state, 4),
+                        EvalStats {
+                            wins: 2,
+                            draws: 0,
+                            losses: 2,
+                        }
+                    );
+                }
+            },
+        );
+        assert_eq!(seen_epochs, vec![0, 1, 2]);
+        assert_eq!(replay_buffer.len(), total_positions);
+        assert!(!trained.optim.to_record().is_empty());
+
+        let (after_v, after_p) = trained.with_search(|s| s.value_and_policy(&state).unwrap());
+        assert_ne!(after_v, before_v);
+        let mut loaded = Mcts::<1, 3>::with_params(
+            ComputeDevice::Cpu,
+            MctsParams {
+                nn_config: tiny_nn_config(6, 0),
+                ..MctsParams::for_testing()
+            },
+        );
+        loaded.load_vars(&ckpt_guard);
+        assert_eq!(
+            loaded.with_search(|s| s.value_and_policy(&state).unwrap()),
+            (after_v, after_p)
+        );
+    }
+
+    #[test]
+    fn test_train_epochs_batched_panic_safety() {
+        let state = opposing_kings_state::<1, 3>();
+        let params = MctsParams {
+            num_games_per_epoch: 2,
+            num_rollouts_per_state: 4,
+            batch_size: 4,
+            training_steps_per_epoch: 1,
+            nn_config: tiny_nn_config(6, 0),
+            ..MctsParams::for_testing()
+        };
+
+        // Case 1: Panic inside on_epoch closes the batch queue and joins workers without deadlock.
+        let mcts = Mcts::with_params(ComputeDevice::Cpu, params.clone());
+        let mut replay_buffer = ReplayBuffer::new(256);
+        let started = std::time::Instant::now();
+        let on_epoch_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = mcts.train_epochs_batched(
+                &state,
+                &mut replay_buffer,
+                3,
+                nz(2),
+                nz(4),
+                |epoch, _, _| {
+                    if epoch == 0 {
+                        panic!("simulated batched on_epoch panic");
+                    }
+                },
+            );
+        }));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let payload = on_epoch_panic.expect_err("expected on_epoch panic to propagate");
+        let msg = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            msg.contains("simulated batched on_epoch panic"),
+            "unexpected panic payload: {msg:?}"
+        );
+
+        // Case 2: Worker panic unblocks server and peer workers and propagates without deadlock.
+        let mut mcts = Mcts::with_params(
+            ComputeDevice::Cpu,
+            MctsParams {
+                num_games_per_epoch: 4,
+                ..params
+            },
+        );
+        mcts.all_possible_moves_idx.clear();
+        let mut replay_buffer = ReplayBuffer::new(256);
+        let mut on_epoch_calls = 0;
+        let started = std::time::Instant::now();
+        let worker_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = mcts.train_epochs_batched(
+                &state,
+                &mut replay_buffer,
+                2,
+                nz(2),
+                nz(4),
+                |_, _, _| {
+                    on_epoch_calls += 1;
+                },
+            );
+        }));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let worker_payload = worker_panic.expect_err("expected worker panic to propagate");
+        let worker_msg = worker_payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| worker_payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("");
+        assert!(
+            worker_msg.contains("assertion"),
+            "unexpected worker panic payload: {worker_msg:?}"
+        );
+        assert_eq!(on_epoch_calls, 0);
+    }
+
+    #[test]
+    #[ignore = "requires CUDA runtime"]
+    fn test_cuda_train_epochs() {
+        let state = opposing_kings_state::<1, 3>();
+        let cfg = tiny_nn_config(8, 1);
+        let params = MctsParams {
+            num_games_per_epoch: 2,
+            num_rollouts_per_state: 4,
+            batch_size: 4,
+            training_steps_per_epoch: 2,
+            inference_batch_size: nz(4),
+            num_workers: Some(nz(4)),
+            nn_config: cfg,
+            ..MctsParams::for_testing()
+        };
+        let mcts = Mcts::with_params(ComputeDevice::Cuda(0), params);
+        let (before_v, _) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
+        let mut replay_buffer = ReplayBuffer::new(256);
+        let ckpt_guard = TempFileGuard::new_bpk("cuda_train_epochs_ckpt");
+
+        let mut seen_epochs = Vec::new();
+        let mut total_positions = 0;
+        let trained = mcts.train_epochs(
+            &state,
+            &mut replay_buffer,
+            2,
+            |epoch, stats, epoch_model| {
+                seen_epochs.push(epoch);
+                assert_eq!(stats.white_wins, 0);
+                assert!(stats.black_wins >= 2);
+                assert_eq!(stats.draws, 0);
+                assert_eq!(stats.positions_generated, stats.num_games() * 2);
+                assert!(stats.value_loss.is_finite());
+                assert!(stats.policy_loss.is_finite());
+                total_positions += stats.positions_generated;
+
+                epoch_model.save_vars(&ckpt_guard);
+                assert_eq!(
+                    epoch_model.eval_vs_random(&state, 4),
+                    EvalStats {
+                        wins: 2,
+                        draws: 0,
+                        losses: 2,
+                    }
+                );
+            },
+        );
+        assert_eq!(seen_epochs, vec![0, 1]);
+        assert_eq!(replay_buffer.len(), total_positions);
+        assert!(!trained.optim.to_record().is_empty());
+
+        let (after_v, _) = trained.with_search(|s| s.value_and_policy(&state).unwrap());
+        assert_ne!(after_v, before_v);
+        let mut cpu_loaded = Mcts::<1, 3>::with_params(
+            ComputeDevice::Cpu,
+            MctsParams {
+                nn_config: cfg,
+                ..MctsParams::for_testing()
+            },
+        );
+        cpu_loaded.load_vars(&ckpt_guard);
+        let (cpu_v, _) = cpu_loaded.with_search(|s| s.value_and_policy(&state).unwrap());
+        assert!(
+            (cpu_v - after_v).abs() <= 1e-4,
+            "CUDA->CPU checkpoint value mismatch: cuda={after_v}, cpu={cpu_v}"
         );
     }
 
