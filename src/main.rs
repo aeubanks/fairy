@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_PLAY_ROLLOUTS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 const DEFAULT_PLAY_EXPLORATION: f32 = 1.0;
+const DEFAULT_LOG_FILTER: &str = "warn,fairy=info";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum PlaySide {
@@ -548,7 +549,7 @@ enum Command {
 
 fn main() -> std::io::Result<()> {
     use env_logger::{Builder, Env};
-    Builder::from_env(Env::default().default_filter_or("info")).init();
+    Builder::from_env(Env::default().default_filter_or(DEFAULT_LOG_FILTER)).init();
 
     use Command::*;
     match Cli::parse().command {
@@ -1217,5 +1218,23 @@ mod tests {
         }
         .into_opponent();
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn test_default_log_filter() {
+        use log::{Level, Log, Metadata};
+
+        let logger = env_logger::Builder::new()
+            .parse_filters(DEFAULT_LOG_FILTER)
+            .build();
+        let enabled = |level, target| {
+            logger.enabled(&Metadata::builder().level(level).target(target).build())
+        };
+
+        assert!(enabled(Level::Info, "fairy"));
+        assert!(enabled(Level::Info, "fairy::nn_ai"));
+        assert!(!enabled(Level::Debug, "fairy::nn_ai"));
+        assert!(!enabled(Level::Info, "pliron::pass"));
+        assert!(enabled(Level::Warn, "pliron::pass"));
     }
 }
