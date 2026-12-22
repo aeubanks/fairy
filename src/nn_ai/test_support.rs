@@ -1,5 +1,5 @@
 use super::game::{BoardState, all_possible_moves_idx};
-use super::mcts::{MctsSearch, SearchConfig};
+use super::mcts::{MctsSearch, PlayoutCap, SearchConfig};
 use crate::board::{Board, BoardSquare, Move};
 use crate::coord::Coord;
 use crate::nn::{NNConfig, PolicyValueNet};
@@ -134,5 +134,9 @@ impl<const W: usize, const H: usize> TestSearch<W, H> {
 
     pub(super) fn search(&self) -> MctsSearch<'_, W, H> {
         MctsSearch::direct(self.search_config(), &self.model, &self.device)
+    }
+
+    pub(super) fn playout_cap(&self) -> PlayoutCap {
+        PlayoutCap::fixed(nz(self.num_rollouts_per_state))
     }
 }

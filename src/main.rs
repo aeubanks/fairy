@@ -308,6 +308,14 @@ fn parse_non_negative_finite_f32(s: &str) -> Result<f32, String> {
     Ok(x)
 }
 
+fn parse_full_search_prob(s: &str) -> Result<f64, String> {
+    let p: f64 = s.parse().map_err(|e| format!("{e}"))?;
+    if !p.is_finite() || p <= 0.0 || p > 1.0 {
+        return Err(format!("must be finite and in (0.0, 1.0], got {p}"));
+    }
+    Ok(p)
+}
+
 #[derive(Args, Debug, Default)]
 struct NnBodyArgs {
     #[arg(
@@ -358,6 +366,97 @@ impl NnArgs {
             value_head_hidden_layer_size: self.value_head.value_head_hidden_layer_size,
             policy_head_num_filters: self.policy_head.policy_head_num_filters,
         }
+    }
+}
+
+#[derive(Args, Debug)]
+struct NnAiArgs {
+    #[arg(long = "load-vars", help = "load vars from file")]
+    load_vars_path: Option<PathBuf>,
+    #[arg(long = "save-vars", help = "save vars to file")]
+    save_vars_path: Option<PathBuf>,
+    #[arg(long = "stats", help = "write stats to file")]
+    stats_path: Option<PathBuf>,
+    #[arg(long, default_value = "50000")]
+    epochs: usize,
+    #[arg(long, default_value = "0.001")]
+    learning_rate: f64,
+    #[arg(long, default_value = "1.0")]
+    exploration_factor: f32,
+    #[arg(long, default_value = "50")]
+    num_games_per_epoch: usize,
+    #[arg(
+        long,
+        default_value = "100",
+        help = "Full MCTS rollouts per self-play move"
+    )]
+    num_rollouts_per_state: NonZeroUsize,
+    #[arg(
+        long,
+        help = "Fast MCTS rollouts for playout cap randomization (must be < --num-rollouts-per-state)"
+    )]
+    fast_rollouts: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        requires = "fast_rollouts",
+        value_parser = parse_full_search_prob,
+        help = "Probability of full search when --fast-rollouts is set [default: 0.25]"
+    )]
+    full_search_prob: Option<f64>,
+    #[arg(long, default_value_t = nn_ai::DEFAULT_BATCH_SIZE)]
+    batch_size: NonZeroUsize,
+    #[arg(long, default_value_t = nn_ai::DEFAULT_TRAINING_STEPS_PER_EPOCH)]
+    training_steps_per_epoch: NonZeroUsize,
+    #[arg(
+        long,
+        default_value_t = nn_ai::DEFAULT_INFERENCE_BATCH_SIZE,
+        help = "Max batch size for GPU leaf inference"
+    )]
+    inference_batch_size: NonZeroUsize,
+    #[arg(
+        long,
+        help = "Number of concurrent self-play workers [default: CPU cores - 1 on cpu, 2*inference-batch-size on cuda]"
+    )]
+    num_workers: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        default_value_t = ComputeDevice::Cpu,
+        help = "Compute device (cpu, flex, cuda, cuda:<N>)"
+    )]
+    device: ComputeDevice,
+    #[command(flatten)]
+    nn: NnArgs,
+}
+
+impl NnAiArgs {
+    fn into_config(self) -> Result<nn_ai::TrainAiConfig, String> {
+        let playout_cap = match (self.fast_rollouts, self.full_search_prob) {
+            (None, None) => nn_ai::PlayoutCap::fixed(self.num_rollouts_per_state),
+            (Some(fast_rollouts), prob) => nn_ai::PlayoutCap::randomized(
+                self.num_rollouts_per_state,
+                fast_rollouts,
+                prob.unwrap_or(nn_ai::DEFAULT_FULL_SEARCH_PROB),
+            )?,
+            (None, Some(_)) => {
+                return Err("--full-search-prob requires --fast-rollouts".to_string());
+            }
+        };
+        Ok(nn_ai::TrainAiConfig {
+            load_vars_path: self.load_vars_path,
+            save_vars_path: self.save_vars_path,
+            stats_path: self.stats_path,
+            epochs: self.epochs,
+            learning_rate: self.learning_rate,
+            exploration_factor: self.exploration_factor,
+            num_games_per_epoch: self.num_games_per_epoch,
+            playout_cap,
+            batch_size: self.batch_size,
+            training_steps_per_epoch: self.training_steps_per_epoch,
+            inference_batch_size: self.inference_batch_size,
+            num_workers: self.num_workers,
+            nn_config_overrides: self.nn.to_overrides(),
+            device: self.device,
+        })
     }
 }
 
@@ -537,47 +636,7 @@ enum Command {
         #[command(flatten)]
         value_head: NnValueHeadArgs,
     },
-    NnAi {
-        #[arg(long = "load-vars", help = "load vars from file")]
-        load_vars_path: Option<PathBuf>,
-        #[arg(long = "save-vars", help = "save vars to file")]
-        save_vars_path: Option<PathBuf>,
-        #[arg(long = "stats", help = "write stats to file")]
-        stats_path: Option<PathBuf>,
-        #[arg(long, default_value = "50000")]
-        epochs: usize,
-        #[arg(long, default_value = "0.001")]
-        learning_rate: f64,
-        #[arg(long, default_value = "1.0")]
-        exploration_factor: f32,
-        #[arg(long, default_value = "50")]
-        num_games_per_epoch: usize,
-        #[arg(long, default_value = "100")]
-        num_rollouts_per_state: usize,
-        #[arg(long, default_value_t = nn_ai::DEFAULT_BATCH_SIZE)]
-        batch_size: NonZeroUsize,
-        #[arg(long, default_value_t = nn_ai::DEFAULT_TRAINING_STEPS_PER_EPOCH)]
-        training_steps_per_epoch: NonZeroUsize,
-        #[arg(
-            long,
-            default_value_t = nn_ai::DEFAULT_INFERENCE_BATCH_SIZE,
-            help = "Max batch size for GPU leaf inference"
-        )]
-        inference_batch_size: NonZeroUsize,
-        #[arg(
-            long,
-            help = "Number of concurrent self-play workers [default: CPU cores - 1 on cpu, 2*inference-batch-size on cuda]"
-        )]
-        num_workers: Option<NonZeroUsize>,
-        #[arg(
-            long,
-            default_value_t = ComputeDevice::Cpu,
-            help = "Compute device (cpu, flex, cuda, cuda:<N>)"
-        )]
-        device: ComputeDevice,
-        #[command(flatten)]
-        nn: NnArgs,
-    },
+    NnAi(NnAiArgs),
     NnMatch(NnMatchArgs),
     Play(PlayArgs),
 }
@@ -622,37 +681,7 @@ fn main() -> std::io::Result<()> {
             .resolve_default();
             nn_tablebase::train_nn_tablebase_value::<6, 6>(500, 500, 500, nn_config, device);
         }
-        NnAi {
-            load_vars_path,
-            save_vars_path,
-            stats_path,
-            epochs,
-            learning_rate,
-            exploration_factor,
-            num_games_per_epoch,
-            num_rollouts_per_state,
-            batch_size,
-            training_steps_per_epoch,
-            inference_batch_size,
-            num_workers,
-            device,
-            nn,
-        } => nn_ai::train_ai(nn_ai::TrainAiConfig {
-            load_vars_path,
-            save_vars_path,
-            stats_path,
-            epochs,
-            learning_rate,
-            exploration_factor,
-            num_games_per_epoch,
-            num_rollouts_per_state,
-            batch_size,
-            training_steps_per_epoch,
-            inference_batch_size,
-            num_workers,
-            nn_config_overrides: nn.to_overrides(),
-            device,
-        }),
+        NnAi(args) => nn_ai::train_ai(args.into_config().map_err(std::io::Error::other)?),
         NnMatch(args) => nn_ai::play_match(args.into_config()),
         Play(args) => play_game(args)?,
     }
@@ -666,38 +695,32 @@ mod tests {
 
     #[test]
     fn test_nn_ai_cli_parsing() {
+        let nz = |n| NonZeroUsize::new(n).unwrap();
         let parse = |extra: &[&str]| {
             Cli::try_parse_from(["fairy", "nn-ai"].into_iter().chain(extra.iter().copied()))
         };
-
-        let Command::NnAi {
-            batch_size,
-            training_steps_per_epoch,
-            inference_batch_size,
-            num_workers,
-            device,
-            ..
-        } = parse(&[]).unwrap().command
-        else {
-            panic!("expected NnAi command");
+        let parse_config = |extra: &[&str]| match parse(extra).unwrap().command {
+            Command::NnAi(args) => args.into_config(),
+            _ => panic!("expected NnAi command"),
         };
-        assert_eq!(batch_size, nn_ai::DEFAULT_BATCH_SIZE);
+
+        let defaults = parse_config(&[]).unwrap();
+        assert_eq!(defaults.playout_cap, nn_ai::PlayoutCap::fixed(nz(100)));
+        assert_eq!(defaults.batch_size, nn_ai::DEFAULT_BATCH_SIZE);
         assert_eq!(
-            training_steps_per_epoch,
+            defaults.training_steps_per_epoch,
             nn_ai::DEFAULT_TRAINING_STEPS_PER_EPOCH
         );
-        assert_eq!(inference_batch_size, nn_ai::DEFAULT_INFERENCE_BATCH_SIZE);
-        assert_eq!(num_workers, None);
-        assert_eq!(device, ComputeDevice::Cpu);
+        assert_eq!(
+            defaults.inference_batch_size,
+            nn_ai::DEFAULT_INFERENCE_BATCH_SIZE
+        );
+        assert_eq!(defaults.num_workers, None);
+        assert_eq!(defaults.device, ComputeDevice::Cpu);
 
-        let Command::NnAi {
-            batch_size,
-            training_steps_per_epoch,
-            inference_batch_size,
-            num_workers,
-            device,
-            ..
-        } = parse(&[
+        let custom = parse_config(&[
+            "--num-rollouts-per-state",
+            "50",
             "--batch-size",
             "32",
             "--training-steps-per-epoch",
@@ -709,19 +732,53 @@ mod tests {
             "--device",
             "cuda:1",
         ])
-        .unwrap()
-        .command
-        else {
-            panic!("expected NnAi command");
-        };
-        assert_eq!(batch_size.get(), 32);
-        assert_eq!(training_steps_per_epoch.get(), 16);
-        assert_eq!(inference_batch_size.get(), 64);
-        assert_eq!(num_workers.map(NonZeroUsize::get), Some(8));
-        assert_eq!(device, ComputeDevice::Cuda(1));
+        .unwrap();
+        assert_eq!(custom.playout_cap, nn_ai::PlayoutCap::fixed(nz(50)));
+        assert_eq!(custom.batch_size.get(), 32);
+        assert_eq!(custom.training_steps_per_epoch.get(), 16);
+        assert_eq!(custom.inference_batch_size.get(), 64);
+        assert_eq!(custom.num_workers.map(NonZeroUsize::get), Some(8));
+        assert_eq!(custom.device, ComputeDevice::Cuda(1));
+
+        let randomized_default_prob = parse_config(&["--fast-rollouts", "20"]).unwrap();
+        assert_eq!(
+            randomized_default_prob.playout_cap,
+            nn_ai::PlayoutCap::randomized(nz(100), nz(20), nn_ai::DEFAULT_FULL_SEARCH_PROB)
+                .unwrap()
+        );
+
+        let randomized_custom = parse_config(&[
+            "--num-rollouts-per-state",
+            "80",
+            "--fast-rollouts",
+            "16",
+            "--full-search-prob",
+            "0.5",
+        ])
+        .unwrap();
+        assert_eq!(
+            randomized_custom.playout_cap,
+            nn_ai::PlayoutCap::randomized(nz(80), nz(16), 0.5).unwrap()
+        );
+
+        let randomized_prob_one =
+            parse_config(&["--fast-rollouts", "20", "--full-search-prob", "1.0"]).unwrap();
+        assert_eq!(
+            randomized_prob_one.playout_cap,
+            nn_ai::PlayoutCap::randomized(nz(100), nz(20), 1.0).unwrap()
+        );
 
         for invalid in [
-            &["--batch-size", "0"][..],
+            &["--num-rollouts-per-state", "0"][..],
+            &["--fast-rollouts", "0"],
+            &["--full-search-prob", "0.25"],
+            &["--fast-rollouts", "20", "--full-search-prob", "0.0"],
+            &["--fast-rollouts", "20", "--full-search-prob=-0.1"],
+            &["--fast-rollouts", "20", "--full-search-prob", "1.5"],
+            &["--fast-rollouts", "20", "--full-search-prob", "NaN"],
+            &["--fast-rollouts", "20", "--full-search-prob", "inf"],
+            &["--fast-rollouts", "20", "--full-search-prob=-inf"],
+            &["--batch-size", "0"],
             &["--batch-size=-1"],
             &["--training-steps-per-epoch", "0"],
             &["--training-steps-per-epoch=-1"],
@@ -731,6 +788,16 @@ mod tests {
             &["--num-workers=-1"],
         ] {
             assert!(parse(invalid).is_err(), "expected failure for {invalid:?}");
+        }
+
+        for invalid_combo in [
+            &["--num-rollouts-per-state", "50", "--fast-rollouts", "50"][..],
+            &["--num-rollouts-per-state", "50", "--fast-rollouts", "60"],
+        ] {
+            assert!(
+                parse_config(invalid_combo).is_err(),
+                "expected config error for {invalid_combo:?}"
+            );
         }
     }
 
@@ -862,14 +929,14 @@ mod tests {
         };
 
         // nn-ai: omitted flags stay None and device defaults to cpu.
-        let Command::NnAi { nn, device, .. } = parse_sub("nn-ai", &[]).unwrap().command else {
+        let Command::NnAi(args) = parse_sub("nn-ai", &[]).unwrap().command else {
             panic!("expected NnAi command");
         };
-        assert_eq!(nn.to_overrides(), NNConfigOverrides::default());
-        assert_eq!(device, ComputeDevice::Cpu);
+        assert_eq!(args.nn.to_overrides(), NNConfigOverrides::default());
+        assert_eq!(args.device, ComputeDevice::Cpu);
 
         // nn-ai: custom flags including --body-num-res-blocks 0 and --device.
-        let Command::NnAi { nn, device, .. } = parse_sub(
+        let Command::NnAi(args) = parse_sub(
             "nn-ai",
             &[
                 "--body-num-filters",
@@ -892,7 +959,7 @@ mod tests {
             panic!("expected NnAi command");
         };
         assert_eq!(
-            nn.to_overrides(),
+            args.nn.to_overrides(),
             NNConfigOverrides {
                 body_num_filters: Some(nz(64)),
                 body_num_res_blocks: Some(0),
@@ -901,7 +968,7 @@ mod tests {
                 policy_head_num_filters: Some(nz(16)),
             }
         );
-        assert_eq!(device, ComputeDevice::Cuda(0));
+        assert_eq!(args.device, ComputeDevice::Cuda(0));
 
         // nn-ai: reject 0 for positive dims, negative values, and invalid --device values.
         for invalid in [

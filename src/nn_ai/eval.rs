@@ -607,6 +607,7 @@ mod tests {
     use crate::coord::Coord;
     use crate::nn::NNConfig;
     use crate::nn_ai::checkpoint::save_model;
+    use crate::nn_ai::mcts::PlayoutCap;
     use crate::nn_ai::test_support::{
         TempFileGuard, TestSearch, forced_cycle_state, nz, opposing_kings_state, save_raw_model,
         tiny_nn_config,
@@ -1167,7 +1168,10 @@ mod tests {
                 assert_eq!(search.value_and_policy(&state), Err(Stopped));
                 assert_eq!(search.search_best_move(&state, &mut visited), Err(Stopped));
                 assert_eq!(search.select_best_move(&state, &mut visited), Err(Stopped));
-                assert!(matches!(search.get_examples(&state), Err(Stopped)));
+                assert!(matches!(
+                    search.get_examples(&state, PlayoutCap::fixed(nz(4))),
+                    Err(Stopped)
+                ));
                 let mut rng = StdRng::seed_from_u64(0);
                 assert_eq!(
                     play_vs_random(&search, &state, Player::White, &mut rng),

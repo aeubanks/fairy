@@ -5,7 +5,7 @@ use super::eval::{
     DEFAULT_INFERENCE_BATCH_SIZE, EvalExecution, EvalStats, eval_batch_on_device, eval_vs_random,
 };
 use super::game::{BoardState, GameOutcome, all_possible_moves_idx, flip_move_for_player};
-use super::mcts::{MctsExample, MctsSearch, SearchConfig};
+use super::mcts::{MctsExample, MctsSearch, PlayoutCap, SearchConfig};
 use crate::batch_eval::{BatchQueue, DEFAULT_FLUSH_TIMEOUT};
 use crate::board::{Move, presets};
 use crate::nn::{ComputeDevice, NNConfig, NNConfigOverrides, PolicyValueNet, boards_to_tensor};
@@ -181,6 +181,7 @@ struct TrainingStats {
     white_wins: usize,
     black_wins: usize,
     draws: usize,
+    total_plies: usize,
     positions_generated: usize,
     training_steps: usize,
     samples_trained: usize,
@@ -198,6 +199,7 @@ impl TrainingStats {
             white_wins: pending.white_wins,
             black_wins: pending.black_wins,
             draws: pending.draws,
+            total_plies: pending.total_plies,
             positions_generated: pending.positions_generated,
             training_steps,
             samples_trained: step_stats.samples_trained,
@@ -213,7 +215,7 @@ impl TrainingStats {
     fn avg_game_length(&self) -> f64 {
         let games = self.num_games();
         assert!(games > 0, "cannot compute avg_game_length with zero games");
-        self.positions_generated as f64 / games as f64
+        self.total_plies as f64 / games as f64
     }
 }
 
@@ -221,6 +223,7 @@ impl TrainingStats {
 struct TrainingRunSummary {
     epochs: usize,
     games: usize,
+    total_plies: usize,
     positions_generated: usize,
     optimizer_steps: usize,
     samples_trained: usize,
@@ -234,8 +237,15 @@ impl TrainingRunSummary {
             stats.positions_generated > 0,
             "epoch must generate at least one position"
         );
+        assert!(
+            stats.positions_generated <= stats.total_plies,
+            "recorded positions ({}) cannot exceed total plies ({})",
+            stats.positions_generated,
+            stats.total_plies
+        );
         self.epochs += 1;
         self.games += games;
+        self.total_plies += stats.total_plies;
         self.positions_generated += stats.positions_generated;
         self.optimizer_steps += stats.training_steps;
         self.samples_trained += stats.samples_trained;
@@ -246,7 +256,7 @@ impl TrainingRunSummary {
             self.games > 0,
             "cannot compute avg_game_length with zero games"
         );
-        self.positions_generated as f64 / self.games as f64
+        self.total_plies as f64 / self.games as f64
     }
 
     fn samples_per_position(&self) -> f64 {
@@ -271,6 +281,7 @@ struct PendingEpochGames {
     white_wins: usize,
     black_wins: usize,
     draws: usize,
+    total_plies: usize,
     positions_generated: usize,
 }
 
@@ -279,12 +290,21 @@ impl PendingEpochGames {
         self.white_wins + self.black_wins + self.draws
     }
 
-    fn record(&mut self, outcome: GameOutcome, positions: usize) {
+    fn is_ready(&self, min_games: usize) -> bool {
+        self.num_games() >= min_games && self.positions_generated > 0
+    }
+
+    fn record(&mut self, outcome: GameOutcome, plies: usize, positions: usize) {
+        assert!(
+            positions <= plies,
+            "recorded positions ({positions}) cannot exceed plies ({plies})"
+        );
         match outcome {
             GameOutcome::Win(Player::White) => self.white_wins += 1,
             GameOutcome::Win(Player::Black) => self.black_wins += 1,
             GameOutcome::Draw => self.draws += 1,
         }
+        self.total_plies += plies;
         self.positions_generated += positions;
     }
 }
@@ -417,7 +437,7 @@ fn run_training_steps(
 struct MctsParams {
     exploration_factor: f32,
     learning_rate: f64,
-    num_rollouts_per_state: usize,
+    playout_cap: PlayoutCap,
     num_games_per_epoch: usize,
     batch_size: usize,
     training_steps_per_epoch: usize,
@@ -432,7 +452,7 @@ impl Default for MctsParams {
             exploration_factor: 0.1,
             learning_rate: 0.001,
             num_games_per_epoch: 20,
-            num_rollouts_per_state: 50,
+            playout_cap: PlayoutCap::fixed(NonZeroUsize::new(50).unwrap()),
             batch_size: DEFAULT_BATCH_SIZE.get(),
             training_steps_per_epoch: DEFAULT_TRAINING_STEPS_PER_EPOCH.get(),
             inference_batch_size: DEFAULT_INFERENCE_BATCH_SIZE,
@@ -449,7 +469,7 @@ impl MctsParams {
             exploration_factor: 0.1,
             learning_rate: 0.001,
             num_games_per_epoch: 4,
-            num_rollouts_per_state: 10,
+            playout_cap: PlayoutCap::fixed(NonZeroUsize::new(10).unwrap()),
             batch_size: 4,
             training_steps_per_epoch: 2,
             inference_batch_size: DEFAULT_INFERENCE_BATCH_SIZE,
@@ -463,7 +483,7 @@ struct Mcts<const W: usize, const H: usize> {
     all_possible_moves_idx: FxHashMap<Move, usize>,
     exploration_factor: f32,
     learning_rate: f64,
-    num_rollouts_per_state: usize,
+    playout_cap: PlayoutCap,
     num_games_per_epoch: usize,
     batch_size: usize,
     training_steps_per_epoch: usize,
@@ -491,10 +511,6 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             params.num_games_per_epoch > 0,
             "num games per epoch must be positive"
         );
-        assert!(
-            params.num_rollouts_per_state > 0,
-            "num rollouts per state must be positive"
-        );
         let all_possible_moves_idx = all_possible_moves_idx(W as i8, H as i8);
         let num_moves = all_possible_moves_idx.len();
         let device = compute_device.to_burn_device();
@@ -507,7 +523,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             exploration_factor: params.exploration_factor,
             learning_rate: params.learning_rate,
             num_games_per_epoch: params.num_games_per_epoch,
-            num_rollouts_per_state: params.num_rollouts_per_state,
+            playout_cap: params.playout_cap,
             batch_size: params.batch_size,
             training_steps_per_epoch: params.training_steps_per_epoch,
             inference_batch_size: params.inference_batch_size,
@@ -536,7 +552,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         SearchConfig {
             all_possible_moves_idx: &self.all_possible_moves_idx,
             exploration_factor: self.exploration_factor,
-            num_rollouts_per_state: self.num_rollouts_per_state,
+            num_rollouts_per_state: self.playout_cap.full_rollouts().get(),
         }
     }
 
@@ -600,12 +616,16 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         if epochs == 0 {
             return self;
         }
+        assert!(
+            starting_state.game_result(&FxHashSet::default()).is_none(),
+            "starting_state must be non-terminal"
+        );
 
         let Self {
             all_possible_moves_idx,
             exploration_factor,
             learning_rate,
-            num_rollouts_per_state,
+            playout_cap,
             num_games_per_epoch,
             batch_size,
             training_steps_per_epoch,
@@ -620,7 +640,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         let search_config = SearchConfig {
             all_possible_moves_idx: &all_possible_moves_idx,
             exploration_factor,
-            num_rollouts_per_state,
+            num_rollouts_per_state: playout_cap.full_rollouts().get(),
         };
         let eval_exec = EvalExecution::Direct { num_workers };
 
@@ -660,7 +680,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
 
                             let search = MctsSearch::direct(search_config, &worker_model, &device);
                             let game = search
-                                .get_examples(starting_state)
+                                .get_examples(starting_state, playout_cap)
                                 .expect("Direct evaluator cannot stop");
 
                             let Ok(mut state) = replay.lock() else {
@@ -671,7 +691,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                             }
                             let num_examples = game.examples.len();
                             state.buffer.push(game.examples);
-                            state.pending.record(game.outcome, num_examples);
+                            state.pending.record(game.outcome, game.plies, num_examples);
                             drop(state);
                             condvar.notify_one();
                         }
@@ -685,7 +705,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                     break;
                 };
                 let Ok(mut state) = condvar.wait_while(guard, |state| {
-                    !state.worker_panicked && state.pending.num_games() < num_games_per_epoch
+                    !state.worker_panicked && !state.pending.is_ready(num_games_per_epoch)
                 }) else {
                     break;
                 };
@@ -748,7 +768,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             all_possible_moves_idx,
             exploration_factor,
             learning_rate,
-            num_rollouts_per_state,
+            playout_cap,
             num_games_per_epoch,
             batch_size,
             training_steps_per_epoch,
@@ -773,12 +793,16 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         if epochs == 0 {
             return self;
         }
+        assert!(
+            starting_state.game_result(&FxHashSet::default()).is_none(),
+            "starting_state must be non-terminal"
+        );
 
         let Self {
             all_possible_moves_idx,
             exploration_factor,
             learning_rate,
-            num_rollouts_per_state,
+            playout_cap,
             num_games_per_epoch,
             batch_size,
             training_steps_per_epoch,
@@ -793,7 +817,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         let search_config = SearchConfig {
             all_possible_moves_idx: &all_possible_moves_idx,
             exploration_factor,
-            num_rollouts_per_state,
+            num_rollouts_per_state: playout_cap.full_rollouts().get(),
         };
         let eval_exec = EvalExecution::Batched {
             inference_batch_size,
@@ -831,7 +855,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                     s.spawn(move || {
                         while !stop.load(Ordering::Acquire) {
                             let search = MctsSearch::batched(search_config, &worker, 0);
-                            let Ok(game) = search.get_examples(starting_state) else {
+                            let Ok(game) = search.get_examples(starting_state, playout_cap) else {
                                 break;
                             };
 
@@ -844,7 +868,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                                 } else {
                                     let num_examples = game.examples.len();
                                     state.buffer.push(game.examples);
-                                    state.pending.record(game.outcome, num_examples);
+                                    state.pending.record(game.outcome, game.plies, num_examples);
                                     false
                                 }
                             };
@@ -870,7 +894,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                             let state = replay
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            state.pending.num_games() >= num_games_per_epoch
+                            state.pending.is_ready(num_games_per_epoch)
                         },
                         |_model_id, reqs| {
                             eval_batch_on_device(
@@ -962,7 +986,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             all_possible_moves_idx,
             exploration_factor,
             learning_rate,
-            num_rollouts_per_state,
+            playout_cap,
             num_games_per_epoch,
             batch_size,
             training_steps_per_epoch,
@@ -985,7 +1009,7 @@ pub struct TrainAiConfig {
     pub learning_rate: f64,
     pub exploration_factor: f32,
     pub num_games_per_epoch: usize,
-    pub num_rollouts_per_state: usize,
+    pub playout_cap: PlayoutCap,
     pub batch_size: NonZeroUsize,
     pub training_steps_per_epoch: NonZeroUsize,
     pub inference_batch_size: NonZeroUsize,
@@ -1003,7 +1027,7 @@ pub fn train_ai(config: TrainAiConfig) {
         learning_rate,
         exploration_factor,
         num_games_per_epoch,
-        num_rollouts_per_state,
+        playout_cap,
         batch_size,
         training_steps_per_epoch,
         inference_batch_size,
@@ -1014,6 +1038,7 @@ pub fn train_ai(config: TrainAiConfig) {
     let nn_config = resolve_train_nn_config(load_vars_path.as_deref(), nn_config_overrides)
         .unwrap_or_else(|err| panic!("{err}"));
     info!("device: {compute_device}");
+    info!("playout cap: {playout_cap}");
     info!("NN config: {nn_config:?}");
 
     let mut stats_file = stats_path.map(|p| {
@@ -1034,7 +1059,7 @@ pub fn train_ai(config: TrainAiConfig) {
         exploration_factor,
         learning_rate,
         num_games_per_epoch,
-        num_rollouts_per_state,
+        playout_cap,
         batch_size: batch_size.get(),
         training_steps_per_epoch: training_steps_per_epoch.get(),
         inference_batch_size,
@@ -1160,7 +1185,7 @@ pub fn train_ai(config: TrainAiConfig) {
             }
             break;
         }
-        for _ in 0..num_rollouts_per_state {
+        for _ in 0..playout_cap.full_rollouts().get() {
             search
                 .perform_one_rollout(&mut node, &state, &mut visited)
                 .expect("Direct evaluator cannot stop");
@@ -1271,7 +1296,7 @@ mod tests {
         };
         let params = MctsParams {
             num_games_per_epoch: 1,
-            num_rollouts_per_state: 4,
+            playout_cap: PlayoutCap::fixed(nz(4)),
             ..MctsParams::for_testing()
         };
         let batch_size = params.batch_size;
@@ -1333,6 +1358,7 @@ mod tests {
             white_wins: 1,
             black_wins: 1,
             draws: 1,
+            total_plies: 20,
             positions_generated: 20,
             training_steps: 4,
             samples_trained: 32,
@@ -1343,6 +1369,7 @@ mod tests {
             white_wins: 2,
             black_wins: 2,
             draws: 1,
+            total_plies: 44,
             positions_generated: 44,
             training_steps: 4,
             samples_trained: 64,
@@ -1352,6 +1379,7 @@ mod tests {
 
         assert_eq!(summary.epochs, 2);
         assert_eq!(summary.games, 8);
+        assert_eq!(summary.total_plies, 64);
         assert_eq!(summary.positions_generated, 64);
         assert_eq!(summary.optimizer_steps, 8);
         assert_eq!(summary.samples_trained, 96);
@@ -1359,6 +1387,60 @@ mod tests {
         assert_eq!(summary.samples_per_position(), 1.5);
         assert_eq!(summary.approx_epochs_in_buffer(64), 2.0);
         assert_eq!(summary.approx_epochs_in_buffer(48), 1.5);
+
+        // With playout cap randomization, avg_game_length uses total_plies while
+        // samples_per_position and approx_epochs_in_buffer stay denominated by positions_generated.
+        let epoch1 = TrainingStats {
+            white_wins: 2,
+            black_wins: 1,
+            draws: 0,
+            total_plies: 30,
+            positions_generated: 10,
+            training_steps: 4,
+            samples_trained: 30,
+            value_loss: 0.3,
+            policy_loss: 0.7,
+        };
+        let epoch2 = TrainingStats {
+            white_wins: 1,
+            black_wins: 3,
+            draws: 1,
+            total_plies: 50,
+            positions_generated: 15,
+            training_steps: 4,
+            samples_trained: 45,
+            value_loss: 0.2,
+            policy_loss: 0.6,
+        };
+        assert_eq!(epoch1.avg_game_length(), 10.0);
+        assert_eq!(epoch2.avg_game_length(), 10.0);
+        let mut randomized_summary = TrainingRunSummary::default();
+        randomized_summary.record_epoch(&epoch1);
+        randomized_summary.record_epoch(&epoch2);
+        assert_eq!(randomized_summary.games, 8);
+        assert_eq!(randomized_summary.total_plies, 80);
+        assert_eq!(randomized_summary.positions_generated, 25);
+        assert_eq!(randomized_summary.avg_game_length(), 10.0);
+        assert_eq!(randomized_summary.samples_per_position(), 3.0);
+        assert_eq!(randomized_summary.approx_epochs_in_buffer(25), 2.0);
+        assert_eq!(randomized_summary.approx_epochs_in_buffer(15), 1.2);
+
+        // PendingEpochGames requires both min_games and at least one recorded position.
+        let mut pending = PendingEpochGames::default();
+        pending.record(GameOutcome::Draw, 4, 0);
+        pending.record(GameOutcome::Win(Player::White), 2, 0);
+        assert_eq!(pending.num_games(), 2);
+        assert_eq!(pending.total_plies, 6);
+        assert_eq!(pending.positions_generated, 0);
+        assert!(!pending.is_ready(2));
+        pending.record(GameOutcome::Win(Player::Black), 2, 1);
+        assert!(pending.is_ready(2));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                pending.record(GameOutcome::Draw, 2, 3);
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -1374,7 +1456,7 @@ mod tests {
         let num_games = 8;
         let params = MctsParams {
             num_games_per_epoch: num_games,
-            num_rollouts_per_state: 4,
+            playout_cap: PlayoutCap::fixed(nz(4)),
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
@@ -1396,7 +1478,7 @@ mod tests {
     fn test_mcts_train_white_win_and_draw_stats() {
         let params = MctsParams {
             num_games_per_epoch: 2,
-            num_rollouts_per_state: 4,
+            playout_cap: PlayoutCap::fixed(nz(4)),
             training_steps_per_epoch: 1,
             ..MctsParams::for_testing()
         };
@@ -1454,12 +1536,12 @@ mod tests {
         let params = MctsParams {
             batch_size: 4,
             training_steps_per_epoch: 2,
-            num_rollouts_per_state: 4,
+            playout_cap: PlayoutCap::fixed(nz(4)),
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
-        let game1 = mcts.with_search(|s| s.get_examples(&state).unwrap());
-        let game2 = mcts.with_search(|s| s.get_examples(&state).unwrap());
+        let game1 = mcts.with_search(|s| s.get_examples(&state, mcts.playout_cap).unwrap());
+        let game2 = mcts.with_search(|s| s.get_examples(&state, mcts.playout_cap).unwrap());
         assert_eq!(game1.examples.len(), 2);
         assert_eq!(game2.examples.len(), 2);
 
@@ -1501,7 +1583,7 @@ mod tests {
         };
         let params = MctsParams {
             num_games_per_epoch: 2,
-            num_rollouts_per_state: 4,
+            playout_cap: PlayoutCap::fixed(nz(4)),
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
@@ -1549,7 +1631,7 @@ mod tests {
         };
         let params = MctsParams {
             num_games_per_epoch: 1,
-            num_rollouts_per_state: 4,
+            playout_cap: PlayoutCap::fixed(nz(4)),
             training_steps_per_epoch: 1,
             ..MctsParams::for_testing()
         };
@@ -1628,7 +1710,7 @@ mod tests {
         };
         let params = MctsParams {
             num_games_per_epoch: 2,
-            num_rollouts_per_state: 4,
+            playout_cap: PlayoutCap::fixed(nz(4)),
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
@@ -1752,7 +1834,7 @@ mod tests {
         let state = opposing_kings_state::<1, 3>();
         let params = MctsParams {
             num_games_per_epoch: 2,
-            num_rollouts_per_state: 4,
+            playout_cap: PlayoutCap::fixed(nz(4)),
             batch_size: 4,
             training_steps_per_epoch: 2,
             inference_batch_size: nz(2),
@@ -1840,7 +1922,7 @@ mod tests {
         let state = opposing_kings_state::<1, 3>();
         let params = MctsParams {
             num_games_per_epoch: 2,
-            num_rollouts_per_state: 4,
+            playout_cap: PlayoutCap::fixed(nz(4)),
             batch_size: 4,
             training_steps_per_epoch: 1,
             nn_config: tiny_nn_config(6, 0),
@@ -1913,6 +1995,126 @@ mod tests {
             "unexpected worker panic payload: {worker_msg:?}"
         );
         assert_eq!(on_epoch_calls, 0);
+    }
+
+    #[test]
+    fn test_train_epochs_playout_cap_and_terminal_guard() {
+        #[derive(Copy, Clone)]
+        enum TrainMode {
+            Cpu,
+            Batched,
+        }
+
+        fn run_mode(mode: TrainMode) {
+            let run = |mcts: Mcts<1, 3>,
+                       state: &BoardState<1, 3>,
+                       buf: &mut ReplayBuffer<1, 3>,
+                       epochs: usize,
+                       on_epoch: &mut dyn FnMut(usize, &TrainingStats, &EpochModel<'_, 1, 3>)|
+             -> Mcts<1, 3> {
+                match mode {
+                    TrainMode::Cpu => {
+                        mcts.train_epochs_cpu(state, buf, epochs, Some(nz(2)), on_epoch)
+                    }
+                    TrainMode::Batched => {
+                        mcts.train_epochs_batched(state, buf, epochs, nz(2), nz(2), on_epoch)
+                    }
+                }
+            };
+
+            let make_mcts = |num_games_per_epoch, playout_cap, batch_size| {
+                Mcts::with_params(
+                    ComputeDevice::Cpu,
+                    MctsParams {
+                        num_games_per_epoch,
+                        playout_cap,
+                        batch_size,
+                        training_steps_per_epoch: 1,
+                        nn_config: tiny_nn_config(4, 0),
+                        ..MctsParams::for_testing()
+                    },
+                )
+            };
+
+            // 1. Randomized playout cap records a subset of plies while avg_game_length stays exact.
+            let state = opposing_kings_state::<1, 3>();
+            let cap = PlayoutCap::randomized(nz(4), nz(1), 0.25).unwrap();
+            let mut buf = ReplayBuffer::new(256);
+            let mut stats_out = None;
+            let _ = run(
+                make_mcts(12, cap, 4),
+                &state,
+                &mut buf,
+                1,
+                &mut |_, stats, _| {
+                    stats_out = Some(stats.clone());
+                },
+            );
+            let stats = stats_out.expect("expected epoch callback");
+            assert!(stats.num_games() >= 12);
+            assert_eq!(stats.total_plies, stats.num_games() * 2);
+            assert!(stats.positions_generated > 0);
+            assert!(stats.positions_generated < stats.total_plies);
+            assert_eq!(stats.avg_game_length(), 2.0);
+            assert_eq!(buf.len(), stats.positions_generated);
+
+            // 2. Low full_search_prob waits until at least one position is recorded across 0-example games.
+            let low_prob_cap = PlayoutCap::randomized(nz(4), nz(1), 0.15).unwrap();
+            let mut low_buf = ReplayBuffer::new(256);
+            let mut total_positions = 0;
+            let _ = run(
+                make_mcts(1, low_prob_cap, 2),
+                &state,
+                &mut low_buf,
+                3,
+                &mut |_, stats, _| {
+                    assert!(stats.num_games() >= 1);
+                    assert!(stats.positions_generated > 0);
+                    assert!(stats.positions_generated <= stats.total_plies);
+                    assert_eq!(stats.total_plies, stats.num_games() * 2);
+                    assert_eq!(stats.avg_game_length(), 2.0);
+                    total_positions += stats.positions_generated;
+                },
+            );
+            assert_eq!(low_buf.len(), total_positions);
+
+            // 3. Terminal starting_state is a no-op at epochs == 0 and panics at epochs > 0.
+            let terminal = BoardState {
+                board: BoardSquare::<1, 3>::with_pieces(&[(
+                    Coord::new(0, 0),
+                    Piece::new(Player::White, Type::King),
+                )]),
+                player: Player::Black,
+            };
+            let mut term_buf = ReplayBuffer::new(16);
+            let term_mcts = run(
+                make_mcts(1, cap, 2),
+                &terminal,
+                &mut term_buf,
+                0,
+                &mut |_, _, _| {
+                    panic!("epochs == 0 must not invoke callback");
+                },
+            );
+            assert!(term_buf.is_empty());
+
+            let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = run(term_mcts, &terminal, &mut term_buf, 1, &mut |_, _, _| {});
+            }));
+            let payload = panic_res.expect_err("expected panic on terminal starting_state");
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("");
+            assert!(
+                msg.contains("starting_state must be non-terminal"),
+                "unexpected panic payload: {msg:?}"
+            );
+        }
+
+        run_mode(TrainMode::Cpu);
+        run_mode(TrainMode::Batched);
     }
 
     #[test]
@@ -2020,7 +2222,7 @@ mod tests {
         // 3. ComputeDevice::Cuda(0) training and eval_vs_random.
         let params = MctsParams {
             num_games_per_epoch: 2,
-            num_rollouts_per_state: 4,
+            playout_cap: PlayoutCap::fixed(nz(4)),
             batch_size: 2,
             training_steps_per_epoch: 2,
             inference_batch_size: nz(2),

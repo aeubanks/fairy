@@ -9,6 +9,7 @@ use burn::tensor::Device;
 use rand::distributions::Open01;
 use rand::{Rng, thread_rng};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
@@ -16,6 +17,94 @@ use std::sync::Arc;
 const DIRICHLET_ALPHA: f64 = 0.3;
 const DIRICHLET_NOISE_WEIGHT: f32 = 0.25;
 const TEMPERATURE_DROP_PLY: usize = 12;
+pub const DEFAULT_FULL_SEARCH_PROB: f64 = 0.25;
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+enum PlayoutCapKind {
+    Fixed(NonZeroUsize),
+    Randomized {
+        full_rollouts: NonZeroUsize,
+        fast_rollouts: NonZeroUsize,
+        full_search_prob: f64,
+    },
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum MoveSearch {
+    Full(usize),
+    Fast(usize),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PlayoutCap(PlayoutCapKind);
+
+impl PlayoutCap {
+    pub const fn fixed(rollouts: NonZeroUsize) -> Self {
+        Self(PlayoutCapKind::Fixed(rollouts))
+    }
+
+    pub fn randomized(
+        full_rollouts: NonZeroUsize,
+        fast_rollouts: NonZeroUsize,
+        full_search_prob: f64,
+    ) -> Result<Self, String> {
+        if fast_rollouts >= full_rollouts {
+            return Err(format!(
+                "fast_rollouts ({fast_rollouts}) must be less than full_rollouts ({full_rollouts})"
+            ));
+        }
+        if !full_search_prob.is_finite() || full_search_prob <= 0.0 || full_search_prob > 1.0 {
+            return Err(format!(
+                "full_search_prob must be finite and in (0.0, 1.0], got {full_search_prob}"
+            ));
+        }
+        Ok(Self(PlayoutCapKind::Randomized {
+            full_rollouts,
+            fast_rollouts,
+            full_search_prob,
+        }))
+    }
+
+    pub const fn full_rollouts(self) -> NonZeroUsize {
+        match self.0 {
+            PlayoutCapKind::Fixed(rollouts) => rollouts,
+            PlayoutCapKind::Randomized { full_rollouts, .. } => full_rollouts,
+        }
+    }
+
+    fn sample_move_search(self, rng: &mut impl Rng) -> MoveSearch {
+        match self.0 {
+            PlayoutCapKind::Fixed(rollouts) => MoveSearch::Full(rollouts.get()),
+            PlayoutCapKind::Randomized {
+                full_rollouts,
+                fast_rollouts,
+                full_search_prob,
+            } => {
+                if rng.gen_bool(full_search_prob) {
+                    MoveSearch::Full(full_rollouts.get())
+                } else {
+                    MoveSearch::Fast(fast_rollouts.get())
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for PlayoutCap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            PlayoutCapKind::Fixed(rollouts) => write!(f, "fixed({rollouts})"),
+            PlayoutCapKind::Randomized {
+                full_rollouts,
+                fast_rollouts,
+                full_search_prob,
+            } => write!(
+                f,
+                "randomized(full={full_rollouts}, fast={fast_rollouts}, prob={full_search_prob})"
+            ),
+        }
+    }
+}
 
 // Marsaglia-Tsang (2000) sampler for Gamma(alpha, 1) with alpha >= 1.
 fn sample_gamma_ge_one(alpha: f64, rng: &mut impl Rng) -> f64 {
@@ -172,30 +261,22 @@ impl MctsParent {
     }
 }
 
-fn select_self_play_move(
-    parent: &MctsParent,
-    improved_policy: &FxHashMap<Move, f32>,
-    ply: usize,
-    rng: &mut impl Rng,
-) -> Move {
+fn select_self_play_move(parent: &MctsParent, ply: usize, rng: &mut impl Rng) -> Move {
     if ply >= TEMPERATURE_DROP_PLY {
         return parent.best_move();
     }
-    let sum_prob: f32 = improved_policy.values().copied().filter(|&p| p > 0.0).sum();
-    assert!(sum_prob > 0.0 && sum_prob.is_finite());
-    let mut draw: f32 = rng.gen_range(0.0..sum_prob);
-    let mut last_positive = None;
-    for (&m, &p) in improved_policy {
-        if p <= 0.0 {
-            continue;
-        }
-        if draw < p {
+    let total_visits: u32 = parent.children.values().map(MctsNode::n).sum();
+    assert!(total_visits > 0);
+    debug_assert_eq!(total_visits, parent.n.get() - 1);
+    let mut draw = rng.gen_range(0..total_visits);
+    for (&m, child) in &parent.children {
+        let visits = child.n();
+        if draw < visits {
             return m;
         }
-        draw -= p;
-        last_positive = Some(m);
+        draw -= visits;
     }
-    last_positive.unwrap()
+    unreachable!("draw < sum of child visit counts")
 }
 
 #[derive(Debug)]
@@ -208,6 +289,7 @@ pub(super) struct MctsExample<const W: usize, const H: usize> {
 pub(super) struct SelfPlayGame<const W: usize, const H: usize> {
     pub(super) examples: Vec<MctsExample<W, H>>,
     pub(super) outcome: GameOutcome,
+    pub(super) plies: usize,
 }
 
 pub(super) struct EvalOutput {
@@ -390,58 +472,79 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
     pub(super) fn get_examples(
         &self,
         starting_state: &BoardState<W, H>,
+        playout_cap: PlayoutCap,
+    ) -> Result<SelfPlayGame<W, H>, Stopped> {
+        let mut rng = thread_rng();
+        self.get_examples_with_rng(starting_state, playout_cap, &mut rng)
+    }
+
+    fn get_examples_with_rng(
+        &self,
+        starting_state: &BoardState<W, H>,
+        playout_cap: PlayoutCap,
+        rng: &mut impl Rng,
     ) -> Result<SelfPlayGame<W, H>, Stopped> {
         let mut state = starting_state.clone();
         let mut examples = Vec::<MctsExample<W, H>>::default();
 
         let mut visited = FxHashSet::default();
         let mut node = self.create_node(&state, &visited)?;
-        let mut rng = thread_rng();
         loop {
-            match &mut node {
-                MctsNode::Parent(parent) => {
+            if let MctsNode::Leaf { result, .. } = node {
+                let v = result.value();
+                for e in &mut examples {
+                    e.reward = v;
+                    if e.state.player != state.player {
+                        e.reward *= -1.0;
+                    }
+                }
+                return Ok(SelfPlayGame {
+                    examples,
+                    outcome: result.outcome(state.player),
+                    plies: visited.len(),
+                });
+            }
+
+            let move_search = playout_cap.sample_move_search(rng);
+            let rollouts = match move_search {
+                MoveSearch::Full(rollouts) => {
+                    let MctsNode::Parent(parent) = &mut node else {
+                        unreachable!("non-terminal root must be Parent");
+                    };
                     add_dirichlet_noise(
                         &mut parent.policy,
                         DIRICHLET_ALPHA,
                         DIRICHLET_NOISE_WEIGHT,
-                        &mut rng,
+                        rng,
                     );
+                    rollouts
                 }
-                MctsNode::Leaf { .. } => {}
-            }
-            // perform some rollouts from current depth
-            for _ in 0..self.config.num_rollouts_per_state {
+                MoveSearch::Fast(rollouts) => rollouts,
+            };
+
+            for _ in 0..rollouts {
                 self.perform_one_rollout(&mut node, &state, &mut visited)?;
             }
-            match node {
-                MctsNode::Leaf { result, .. } => {
-                    let v = result.value();
-                    for e in &mut examples {
-                        e.reward = v;
-                        if e.state.player != state.player {
-                            e.reward *= -1.0;
-                        }
-                    }
-                    return Ok(SelfPlayGame {
-                        examples,
-                        outcome: result.outcome(state.player),
-                    });
-                }
-                MctsNode::Parent(mut parent) => {
+
+            let MctsNode::Parent(mut parent) = node else {
+                unreachable!("non-terminal root must remain Parent");
+            };
+            let m = select_self_play_move(&parent, visited.len(), rng);
+            let next_state = state.make_move(m);
+            match move_search {
+                MoveSearch::Full(_) => {
                     let improved_policy = parent.improved_policy();
-                    let m =
-                        select_self_play_move(&parent, &improved_policy, examples.len(), &mut rng);
-                    let next_state = state.make_move(m);
                     examples.push(MctsExample {
                         state: state.clone(),
                         policy: improved_policy,
                         reward: f32::NAN,
                     });
-                    assert!(visited.insert(state));
-                    node = parent.children.remove(&m).unwrap();
-                    state = next_state;
                 }
+                MoveSearch::Fast(_) => {}
             }
+            assert!(visited.insert(state));
+            node = parent.children.remove(&m).unwrap();
+            state = next_state;
         }
     }
 
@@ -554,13 +657,49 @@ mod tests {
     use crate::nn_ai::checkpoint::save_model;
     use crate::nn_ai::game::{DrawReason, GameTermination, MAX_DEPTH};
     use crate::nn_ai::test_support::{
-        TempFileGuard, TestSearch, forced_cycle_state, nz, save_raw_model,
+        TempFileGuard, TestSearch, forced_cycle_state, nz, save_raw_model, tiny_nn_config,
     };
     use crate::piece::{Piece, Type};
     use crate::player::Player;
-    use rand::SeedableRng;
     use rand::rngs::StdRng;
+    use rand::{RngCore, SeedableRng};
     use std::collections::HashSet;
+
+    struct CountingRng {
+        inner: StdRng,
+        draws: usize,
+    }
+
+    impl CountingRng {
+        fn seeded(seed: u64) -> Self {
+            Self {
+                inner: StdRng::seed_from_u64(seed),
+                draws: 0,
+            }
+        }
+    }
+
+    impl RngCore for CountingRng {
+        fn next_u32(&mut self) -> u32 {
+            self.draws += 1;
+            self.inner.next_u32()
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            self.draws += 1;
+            self.inner.next_u64()
+        }
+
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            self.draws += 1;
+            self.inner.fill_bytes(dest);
+        }
+
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+            self.draws += 1;
+            self.inner.try_fill_bytes(dest)
+        }
+    }
 
     fn dummy_visited_states(count: usize) -> FxHashSet<BoardState<3, 3>> {
         let mut visited = FxHashSet::default();
@@ -612,8 +751,9 @@ mod tests {
         };
 
         let ts = TestSearch::<1, 2>::new();
-        let game = ts.search().get_examples(&state).unwrap();
+        let game = ts.search().get_examples(&state, ts.playout_cap()).unwrap();
         assert_eq!(game.outcome, GameOutcome::Win(Player::White));
+        assert_eq!(game.plies, 1);
         let examples = game.examples;
         assert_eq!(examples.len(), 1);
         assert_eq!(examples[0].reward, 1.0);
@@ -640,8 +780,9 @@ mod tests {
         };
 
         let ts = TestSearch::<1, 3>::new();
-        let game = ts.search().get_examples(&state).unwrap();
+        let game = ts.search().get_examples(&state, ts.playout_cap()).unwrap();
         assert_eq!(game.outcome, GameOutcome::Win(Player::Black));
+        assert_eq!(game.plies, 2);
         let examples = game.examples;
         assert_eq!(examples.len(), 2);
         assert_eq!(examples[0].reward, -1.0);
@@ -671,8 +812,9 @@ mod tests {
         let state = forced_cycle_state();
 
         let ts = TestSearch::<1, 6>::new();
-        let game = ts.search().get_examples(&state).unwrap();
+        let game = ts.search().get_examples(&state, ts.playout_cap()).unwrap();
         assert_eq!(game.outcome, GameOutcome::Draw);
+        assert_eq!(game.plies, 4);
         assert_eq!(game.examples.len(), 4);
         for e in game.examples {
             assert_eq!(e.reward, 0.0);
@@ -683,8 +825,9 @@ mod tests {
     fn test_get_examples_draw_repetition_beyond_rollout_depth() {
         let state = forced_cycle_state();
         let ts = TestSearch::<1, 6>::with_rollouts(3);
-        let game = ts.search().get_examples(&state).unwrap();
+        let game = ts.search().get_examples(&state, ts.playout_cap()).unwrap();
         assert_eq!(game.outcome, GameOutcome::Draw);
+        assert_eq!(game.plies, 4);
         assert_eq!(game.examples.len(), 4);
         for e in game.examples {
             assert_eq!(e.reward, 0.0);
@@ -713,8 +856,11 @@ mod tests {
         let search = ts.search();
 
         // Reaching stalemate after White's forced push yields a draw example.
-        let game = search.get_examples(&pre_stalemate).unwrap();
+        let game = search
+            .get_examples(&pre_stalemate, ts.playout_cap())
+            .unwrap();
         assert_eq!(game.outcome, GameOutcome::Draw);
+        assert_eq!(game.plies, 1);
         let examples = game.examples;
         assert_eq!(examples.len(), 1);
         assert_eq!(examples[0].reward, 0.0);
@@ -723,8 +869,9 @@ mod tests {
         assert_eq!(examples[0].policy[&forced_push], 1.0);
 
         // Starting directly from the already-stalemated state returns no examples.
-        let stalemated_game = search.get_examples(&stalemated).unwrap();
+        let stalemated_game = search.get_examples(&stalemated, ts.playout_cap()).unwrap();
         assert_eq!(stalemated_game.outcome, GameOutcome::Draw);
+        assert_eq!(stalemated_game.plies, 0);
         assert!(stalemated_game.examples.is_empty());
     }
 
@@ -777,8 +924,9 @@ mod tests {
         };
 
         let ts = TestSearch::for_testing();
-        let game = ts.search().get_examples(&state).unwrap();
+        let game = ts.search().get_examples(&state, ts.playout_cap()).unwrap();
         let examples = game.examples;
+        assert_eq!(game.plies, examples.len());
         // Shortest legal king capture on presets::mini() is 3 plies (knight jump + capture).
         assert!(examples.len() >= 3);
         assert!(examples.len() <= MAX_DEPTH);
@@ -997,10 +1145,7 @@ mod tests {
 
         let mut rng = StdRng::seed_from_u64(0);
         for _ in 0..64 {
-            assert_eq!(
-                select_self_play_move(parent, &improved_policy, 0, &mut rng),
-                visited_move
-            );
+            assert_eq!(select_self_play_move(parent, 0, &mut rng), visited_move);
         }
     }
 
@@ -1129,13 +1274,12 @@ mod tests {
                 (m_c, make_child(0.0, 1)),
             ]),
         };
-        let improved_policy = parent.improved_policy();
 
         for ply in [0, TEMPERATURE_DROP_PLY - 1] {
             let mut counts = FxHashMap::default();
             let trials = 2_000usize;
             for _ in 0..trials {
-                let m = select_self_play_move(&parent, &improved_policy, ply, &mut rng);
+                let m = select_self_play_move(&parent, ply, &mut rng);
                 *counts.entry(m).or_insert(0usize) += 1;
             }
             for (m, expected) in [(m_a, 0.6), (m_b, 0.3), (m_c, 0.1)] {
@@ -1149,10 +1293,7 @@ mod tests {
 
         for ply in [TEMPERATURE_DROP_PLY, TEMPERATURE_DROP_PLY + 5] {
             for _ in 0..64 {
-                assert_eq!(
-                    select_self_play_move(&parent, &improved_policy, ply, &mut rng),
-                    m_a
-                );
+                assert_eq!(select_self_play_move(&parent, ply, &mut rng), m_a);
             }
         }
 
@@ -1163,11 +1304,10 @@ mod tests {
             policy: FxHashMap::default(),
             children: FxHashMap::from_iter([(m_a, make_child(0.2, 5)), (m_b, make_child(-0.4, 5))]),
         };
-        let tied_policy = tied_parent.improved_policy();
         assert_eq!(tied_parent.best_move(), m_b);
         for _ in 0..64 {
             assert_eq!(
-                select_self_play_move(&tied_parent, &tied_policy, TEMPERATURE_DROP_PLY, &mut rng),
+                select_self_play_move(&tied_parent, TEMPERATURE_DROP_PLY, &mut rng),
                 m_b
             );
         }
@@ -1175,12 +1315,162 @@ mod tests {
         for _ in 0..64 {
             early_seen.insert(select_self_play_move(
                 &tied_parent,
-                &tied_policy,
                 TEMPERATURE_DROP_PLY - 1,
                 &mut rng,
             ));
         }
         assert_eq!(early_seen, HashSet::from([m_a, m_b]));
+    }
+
+    #[test]
+    fn test_playout_cap_validation_and_sampling() {
+        let fixed = PlayoutCap::fixed(nz(12));
+        assert_eq!(fixed.full_rollouts(), nz(12));
+        assert_eq!(fixed.to_string(), "fixed(12)");
+        let mut rng = CountingRng::seeded(1);
+        for _ in 0..8 {
+            assert_eq!(fixed.sample_move_search(&mut rng), MoveSearch::Full(12));
+        }
+        assert_eq!(rng.draws, 0, "Fixed playout cap must not draw from RNG");
+
+        let rand_cap = PlayoutCap::randomized(nz(10), nz(2), DEFAULT_FULL_SEARCH_PROB).unwrap();
+        assert_eq!(rand_cap.full_rollouts(), nz(10));
+        assert_eq!(
+            rand_cap.to_string(),
+            "randomized(full=10, fast=2, prob=0.25)"
+        );
+
+        let always_full = PlayoutCap::randomized(nz(10), nz(9), 1.0).unwrap();
+        assert_eq!(always_full.full_rollouts(), nz(10));
+        for _ in 0..16 {
+            assert_eq!(
+                always_full.sample_move_search(&mut rng),
+                MoveSearch::Full(10)
+            );
+        }
+
+        for (full, fast, prob) in [
+            (10, 10, 0.25),
+            (10, 11, 0.25),
+            (10, 2, 0.0),
+            (10, 2, -0.1),
+            (10, 2, 1.01),
+            (10, 2, f64::NAN),
+            (10, 2, f64::INFINITY),
+            (10, 2, f64::NEG_INFINITY),
+        ] {
+            assert!(
+                PlayoutCap::randomized(nz(full), nz(fast), prob).is_err(),
+                "expected error for full={full} fast={fast} prob={prob}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_get_examples_playout_cap_randomization() {
+        let ts = TestSearch::<1, 6>::with_rollouts(4);
+        let search = ts.search();
+        let cycle = forced_cycle_state();
+        let cap = PlayoutCap::randomized(nz(6), nz(2), 0.25).unwrap();
+
+        let mut rng = StdRng::seed_from_u64(42);
+        let mut total_plies = 0;
+        let mut total_examples = 0;
+        let mut zero_example_games = 0;
+        let mut partial_example_games = 0;
+        for _ in 0..80 {
+            let game = search.get_examples_with_rng(&cycle, cap, &mut rng).unwrap();
+            assert_eq!(game.outcome, GameOutcome::Draw);
+            assert_eq!(game.plies, 4);
+            assert!(game.examples.len() <= game.plies);
+            if game.examples.is_empty() {
+                zero_example_games += 1;
+            } else if game.examples.len() < game.plies {
+                partial_example_games += 1;
+            }
+            for e in &game.examples {
+                assert_eq!(e.reward, 0.0);
+                let prob_sum: f32 = e.policy.values().sum();
+                assert!((prob_sum - 1.0).abs() < 1e-5);
+            }
+            total_plies += game.plies;
+            total_examples += game.examples.len();
+        }
+        assert!(zero_example_games > 0);
+        assert!(partial_example_games > 0);
+        let recorded_frac = total_examples as f64 / total_plies as f64;
+        assert!(
+            (0.15..=0.35).contains(&recorded_frac),
+            "unexpected recorded fraction: {recorded_frac}"
+        );
+
+        // Terminal starting state returns immediately with 0 plies and no RNG draws.
+        let terminal = BoardState {
+            board: BoardSquare::<1, 5>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(0, 2), Piece::new(Player::White, Type::Pawn)),
+                (Coord::new(0, 3), Piece::new(Player::Black, Type::Pawn)),
+                (Coord::new(0, 4), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::Black,
+        };
+        let ts_term = TestSearch::<1, 5>::with_rollouts(4);
+        let mut term_rng = CountingRng::seeded(7);
+        let term_game = ts_term
+            .search()
+            .get_examples_with_rng(&terminal, cap, &mut term_rng)
+            .unwrap();
+        assert_eq!(term_game.outcome, GameOutcome::Draw);
+        assert_eq!(term_game.plies, 0);
+        assert!(term_game.examples.is_empty());
+        assert_eq!(term_rng.draws, 0);
+
+        // Temperature drops based on visited.len() (true ply), even when examples.len() == 0.
+        // On 1xH, both kings are walled behind interlocked pawns and the two middle pawns must
+        // march (H - 8) plies until colliding in stalemate. Beyond TEMPERATURE_DROP_PLY, each
+        // extra fast ply only draws once for playout-cap sampling and never samples a move.
+        fn run_forced_march<const H: usize>() -> (usize, usize) {
+            let state = BoardState {
+                board: BoardSquare::<1, H>::with_pieces(&[
+                    (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                    (Coord::new(0, 1), Piece::new(Player::White, Type::Pawn)),
+                    (Coord::new(0, 2), Piece::new(Player::Black, Type::Pawn)),
+                    (Coord::new(0, 3), Piece::new(Player::White, Type::Pawn)),
+                    (
+                        Coord::new(0, (H - 4) as i8),
+                        Piece::new(Player::Black, Type::Pawn),
+                    ),
+                    (
+                        Coord::new(0, (H - 3) as i8),
+                        Piece::new(Player::White, Type::Pawn),
+                    ),
+                    (
+                        Coord::new(0, (H - 2) as i8),
+                        Piece::new(Player::Black, Type::Pawn),
+                    ),
+                    (
+                        Coord::new(0, (H - 1) as i8),
+                        Piece::new(Player::Black, Type::King),
+                    ),
+                ]),
+                player: Player::White,
+            };
+            let ts = TestSearch::<1, H>::with_options(tiny_nn_config(4, 0), 0.1, 4);
+            let fast_only = PlayoutCap::randomized(nz(4), nz(2), f64::MIN_POSITIVE).unwrap();
+            let mut rng = CountingRng::seeded(11);
+            let game = ts
+                .search()
+                .get_examples_with_rng(&state, fast_only, &mut rng)
+                .unwrap();
+            assert_eq!(game.outcome, GameOutcome::Draw);
+            assert_eq!(game.plies, H - 8);
+            assert!(game.examples.is_empty());
+            (game.plies, rng.draws)
+        }
+
+        let (plies_short, draws_short) = run_forced_march::<22>();
+        let (plies_long, draws_long) = run_forced_march::<28>();
+        assert_eq!(draws_long - draws_short, plies_long - plies_short);
     }
 
     #[test]
