@@ -382,6 +382,23 @@ fn join_worker_handles(handles: Vec<std::thread::ScopedJoinHandle<'_, ()>>) {
     }
 }
 
+fn scaled_training_steps(
+    max_steps: usize,
+    buffer_len: usize,
+    buffer_capacity: NonZeroUsize,
+) -> usize {
+    assert!(max_steps > 0, "training steps must be positive");
+    assert!(
+        (1..=buffer_capacity.get()).contains(&buffer_len),
+        "buffer_len ({buffer_len}) must be in 1..={}",
+        buffer_capacity.get()
+    );
+    let scaled =
+        (max_steps as u128 * buffer_len as u128).div_ceil(buffer_capacity.get() as u128) as usize;
+    debug_assert!((1..=max_steps).contains(&scaled));
+    scaled
+}
+
 fn run_training_steps(
     mut model: PolicyValueNet,
     optim: &mut ModuleOptimizer,
@@ -721,17 +738,18 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                     pending.positions_generated > 0,
                     "epoch generated zero positions"
                 );
+                let effective_steps = scaled_training_steps(
+                    training_steps_per_epoch,
+                    state.buffer.len(),
+                    state.buffer.capacity,
+                );
                 if epoch + 1 == epochs {
                     stop.store(true, Ordering::Release);
                 }
                 drop(state);
 
-                let (updated_model, step_stats) = run_training_steps(
-                    model,
-                    &mut optim,
-                    learning_rate,
-                    training_steps_per_epoch,
-                    || {
+                let (updated_model, step_stats) =
+                    run_training_steps(model, &mut optim, learning_rate, effective_steps, || {
                         sample_training_batch(
                             &replay,
                             batch_size,
@@ -739,15 +757,13 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                             &train_device,
                             &mut rng,
                         )
-                    },
-                );
+                    });
                 model = updated_model;
 
                 let valid_model = Arc::new(model.valid());
                 *latest_model.write().unwrap() = Arc::clone(&valid_model);
 
-                let stats =
-                    TrainingStats::from_epoch(pending, training_steps_per_epoch, step_stats);
+                let stats = TrainingStats::from_epoch(pending, effective_steps, step_stats);
                 let epoch_model = EpochModel {
                     save_model: &valid_model,
                     eval_model: &valid_model,
@@ -912,7 +928,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                     break;
                 }
 
-                let pending = {
+                let (pending, effective_steps) = {
                     let mut state = replay
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -931,21 +947,22 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                         pending.positions_generated > 0,
                         "epoch generated zero positions"
                     );
+                    let effective_steps = scaled_training_steps(
+                        training_steps_per_epoch,
+                        state.buffer.len(),
+                        state.buffer.capacity,
+                    );
                     if epoch + 1 == epochs {
                         stop.store(true, Ordering::Release);
                     }
-                    pending
+                    (pending, effective_steps)
                 };
                 if epoch + 1 == epochs {
                     server.close();
                 }
 
-                let (updated_model, step_stats) = run_training_steps(
-                    model,
-                    &mut optim,
-                    learning_rate,
-                    training_steps_per_epoch,
-                    || {
+                let (updated_model, step_stats) =
+                    run_training_steps(model, &mut optim, learning_rate, effective_steps, || {
                         sample_training_batch(
                             &replay,
                             batch_size,
@@ -953,14 +970,12 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                             &train_device,
                             &mut rng,
                         )
-                    },
-                );
+                    });
                 model = updated_model;
 
                 let save_valid = model.valid();
                 let refreshed_infer = model.to_inference(inference_dtype);
-                let stats =
-                    TrainingStats::from_epoch(pending, training_steps_per_epoch, step_stats);
+                let stats = TrainingStats::from_epoch(pending, effective_steps, step_stats);
                 let epoch_model = EpochModel {
                     save_model: &save_valid,
                     eval_model: &refreshed_infer,
@@ -1302,6 +1317,7 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let batch_size = params.batch_size;
+        let training_steps_per_epoch = params.training_steps_per_epoch;
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         assert!(mcts.optim.to_record().is_empty());
         let mut replay_buffer = ReplayBuffer::new(nz(256));
@@ -1313,7 +1329,14 @@ mod tests {
         assert_eq!(stats.draws, 0);
         assert_eq!(stats.num_games(), stats.black_wins);
         assert_eq!(stats.positions_generated, stats.num_games() * 2);
-        assert_eq!(stats.training_steps, 2);
+        assert_eq!(
+            stats.training_steps,
+            scaled_training_steps(
+                training_steps_per_epoch,
+                replay_buffer.len(),
+                replay_buffer.capacity
+            )
+        );
         assert_eq!(
             stats.samples_trained,
             stats.training_steps * batch_size.min(replay_buffer.len())
@@ -1335,7 +1358,14 @@ mod tests {
         assert_eq!(stats2.draws, 0);
         assert_eq!(stats2.num_games(), stats2.black_wins);
         assert_eq!(stats2.positions_generated, stats2.num_games() * 2);
-        assert_eq!(stats2.training_steps, 2);
+        assert_eq!(
+            stats2.training_steps,
+            scaled_training_steps(
+                training_steps_per_epoch,
+                replay_buffer.len(),
+                replay_buffer.capacity
+            )
+        );
         assert_eq!(stats2.samples_trained, stats2.training_steps * batch_size);
         assert_eq!(stats2.avg_game_length(), 2.0);
         assert!(stats2.value_loss.is_finite());
@@ -1881,10 +1911,13 @@ mod tests {
                 assert_eq!(stats.num_games(), stats.black_wins);
                 assert_eq!(stats.positions_generated, stats.num_games() * 2);
                 assert_eq!(stats.avg_game_length(), 2.0);
-                assert_eq!(stats.training_steps, 2);
+                total_positions += stats.positions_generated;
+                assert_eq!(
+                    stats.training_steps,
+                    scaled_training_steps(2, total_positions, nz(256))
+                );
                 assert!(stats.value_loss.is_finite());
                 assert!(stats.policy_loss.is_finite());
-                total_positions += stats.positions_generated;
 
                 if epoch >= 1 {
                     epoch_model.save_vars(&ckpt_guard);
@@ -2117,6 +2150,112 @@ mod tests {
 
         run_mode(TrainMode::Cpu);
         run_mode(TrainMode::Batched);
+    }
+
+    #[test]
+    fn test_scaled_training_steps() {
+        let cap = nz(100_000);
+        assert_eq!(scaled_training_steps(64, 1, cap), 1);
+        assert_eq!(scaled_training_steps(64, 1562, cap), 1);
+        assert_eq!(scaled_training_steps(64, 1563, cap), 2);
+        assert_eq!(scaled_training_steps(64, 50_000, cap), 32);
+        assert_eq!(scaled_training_steps(64, 50_001, cap), 33);
+        assert_eq!(scaled_training_steps(64, 100_000, cap), 64);
+
+        assert_eq!(scaled_training_steps(1, 1, cap), 1);
+        assert_eq!(scaled_training_steps(1, 100_000, cap), 1);
+
+        assert_eq!(
+            scaled_training_steps(usize::MAX, usize::MAX, NonZeroUsize::MAX),
+            usize::MAX
+        );
+        assert_eq!(scaled_training_steps(usize::MAX, 1, NonZeroUsize::MAX), 1);
+        assert_eq!(
+            scaled_training_steps(usize::MAX, usize::MAX / 2, NonZeroUsize::MAX),
+            usize::MAX / 2
+        );
+
+        for cap in 1..=16 {
+            let capacity = nz(cap);
+            for max_steps in 1..=16 {
+                let mut prev = 1;
+                for len in 1..=cap {
+                    let steps = scaled_training_steps(max_steps, len, capacity);
+                    assert!((1..=max_steps).contains(&steps));
+                    assert!(steps >= prev);
+                    prev = steps;
+                }
+                assert_eq!(scaled_training_steps(max_steps, cap, capacity), max_steps);
+            }
+        }
+
+        assert!(std::panic::catch_unwind(|| scaled_training_steps(0, 1, nz(4))).is_err());
+        assert!(std::panic::catch_unwind(|| scaled_training_steps(4, 0, nz(4))).is_err());
+        assert!(std::panic::catch_unwind(|| scaled_training_steps(4, 5, nz(4))).is_err());
+    }
+
+    #[test]
+    fn test_train_epochs_scales_training_steps_by_buffer_fill() {
+        #[derive(Copy, Clone)]
+        enum TrainMode {
+            Cpu,
+            Batched,
+        }
+
+        let state = opposing_kings_state::<1, 3>();
+        let batch_size = 4;
+        let max_steps = 8;
+
+        for mode in [TrainMode::Cpu, TrainMode::Batched] {
+            let run_once = |capacity: NonZeroUsize| -> (TrainingStats, usize) {
+                let mcts = Mcts::with_params(
+                    ComputeDevice::Cpu,
+                    MctsParams {
+                        num_games_per_epoch: 1,
+                        playout_cap: PlayoutCap::fixed(nz(4)),
+                        batch_size,
+                        training_steps_per_epoch: max_steps,
+                        num_workers: Some(nz(1)),
+                        nn_config: tiny_nn_config(4, 0),
+                        ..MctsParams::for_testing()
+                    },
+                );
+                let mut buf = ReplayBuffer::new(capacity);
+                let mut stats_out = None;
+                let on_epoch = |_, stats: &TrainingStats, _: &EpochModel<'_, 1, 3>| {
+                    stats_out = Some(stats.clone());
+                };
+                match mode {
+                    TrainMode::Cpu => {
+                        let _ = mcts.train_epochs_cpu(&state, &mut buf, 1, Some(nz(1)), on_epoch);
+                    }
+                    TrainMode::Batched => {
+                        let _ =
+                            mcts.train_epochs_batched(&state, &mut buf, 1, nz(2), nz(1), on_epoch);
+                    }
+                }
+                (stats_out.expect("expected epoch callback"), buf.len())
+            };
+
+            let (partial_stats, partial_len) = run_once(nz(256));
+            assert!(partial_stats.training_steps < max_steps);
+            assert_eq!(
+                partial_stats.training_steps,
+                scaled_training_steps(max_steps, partial_len, nz(256))
+            );
+            assert_eq!(
+                partial_stats.samples_trained,
+                partial_stats.training_steps * batch_size.min(partial_len)
+            );
+
+            let (full_stats, full_len) = run_once(nz(2));
+            assert_eq!(full_len, 2);
+            assert_eq!(full_stats.training_steps, max_steps);
+            assert_eq!(
+                full_stats.samples_trained,
+                full_stats.training_steps * batch_size.min(full_len)
+            );
+        }
     }
 
     #[test]

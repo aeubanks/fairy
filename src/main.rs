@@ -405,7 +405,11 @@ struct NnAiArgs {
     full_search_prob: Option<f64>,
     #[arg(long, default_value_t = nn_ai::DEFAULT_BATCH_SIZE)]
     batch_size: NonZeroUsize,
-    #[arg(long, default_value_t = nn_ai::DEFAULT_TRAINING_STEPS_PER_EPOCH)]
+    #[arg(
+        long,
+        default_value_t = nn_ai::DEFAULT_TRAINING_STEPS_PER_EPOCH,
+        help = "Optimizer steps per epoch at full replay buffer (scaled proportionally while filling)"
+    )]
     training_steps_per_epoch: NonZeroUsize,
     #[arg(
         long,
