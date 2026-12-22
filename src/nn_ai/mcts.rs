@@ -11,6 +11,7 @@ use rand::{Rng, thread_rng};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
+use std::sync::Arc;
 
 const DIRICHLET_ALPHA: f64 = 0.3;
 const DIRICHLET_NOISE_WEIGHT: f32 = 0.25;
@@ -210,8 +211,35 @@ pub(super) struct SelfPlayGame<const W: usize, const H: usize> {
 }
 
 pub(super) struct EvalOutput {
-    pub(super) value: f32,
-    pub(super) policy_logits: Vec<f32>,
+    batch_data: Arc<Vec<f32>>,
+    row_start: usize,
+    row_len: usize,
+}
+
+impl EvalOutput {
+    pub(super) fn new(batch_data: Arc<Vec<f32>>, row_start: usize, row_len: usize) -> Self {
+        assert!(row_len >= 1, "EvalOutput row_len must be at least 1");
+        assert!(
+            row_start
+                .checked_add(row_len)
+                .is_some_and(|end| end <= batch_data.len()),
+            "EvalOutput slice {row_start}..+{row_len} out of bounds for len {}",
+            batch_data.len()
+        );
+        Self {
+            batch_data,
+            row_start,
+            row_len,
+        }
+    }
+
+    pub(super) fn value(&self) -> f32 {
+        self.batch_data[self.row_start]
+    }
+
+    pub(super) fn policy_logits(&self) -> &[f32] {
+        &self.batch_data[self.row_start + 1..self.row_start + self.row_len]
+    }
 }
 
 enum LeafEvaluator<'a, const W: usize, const H: usize> {
@@ -266,31 +294,28 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
         &self,
         state: &BoardState<W, H>,
     ) -> Result<(f32, FxHashMap<Move, f32>), Stopped> {
-        let EvalOutput {
-            value,
-            policy_logits,
-        } = match self.evaluator {
+        match self.evaluator {
             LeafEvaluator::Direct { model, device } => {
                 let xs = boards_to_tensor([(&state.board, state.player)], device);
-
-                let (pt, vt) = model.forward(xs);
-                let [v_batch] = vt.dims();
-                let [p_batch, _] = pt.dims();
-                assert_eq!(v_batch, 1);
-                assert_eq!(p_batch, 1);
-
-                EvalOutput {
-                    value: vt.into_scalar::<f32>(),
-                    policy_logits: pt.into_data().try_to_vec::<f32>().unwrap(),
-                }
+                let (data, row_len) = model.forward_flat(xs);
+                assert_eq!(data.len(), row_len);
+                Ok((
+                    data[0],
+                    move_probabilities(&data[1..], self.config.all_possible_moves_idx, state),
+                ))
             }
-            LeafEvaluator::Batched { worker, model_id } => worker.infer(model_id, state.clone())?,
-        };
-
-        Ok((
-            value,
-            move_probabilities(&policy_logits, self.config.all_possible_moves_idx, state),
-        ))
+            LeafEvaluator::Batched { worker, model_id } => {
+                let output = worker.infer(model_id, state.clone())?;
+                Ok((
+                    output.value(),
+                    move_probabilities(
+                        output.policy_logits(),
+                        self.config.all_possible_moves_idx,
+                        state,
+                    ),
+                ))
+            }
+        }
     }
 
     pub(super) fn perform_one_rollout(

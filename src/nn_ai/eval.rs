@@ -14,6 +14,7 @@ use rand::{Rng, SeedableRng, thread_rng};
 use rustc_hash::FxHashSet;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const DEFAULT_INFERENCE_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(128).unwrap();
@@ -54,20 +55,11 @@ pub(super) fn eval_batch_on_device<const W: usize, const H: usize>(
     states: &[BoardState<W, H>],
 ) -> Vec<EvalOutput> {
     let xs = boards_to_tensor(states.iter().map(|s| (&s.board, s.player)), device);
-    let (pt, vt) = model.forward(xs);
-    let [v_batch] = vt.dims();
-    let [p_batch, num_moves] = pt.dims();
-    assert_eq!(v_batch, states.len());
-    assert_eq!(p_batch, states.len());
-    let values = vt.into_data().try_to_vec::<f32>().unwrap();
-    let logits = pt.into_data().try_to_vec::<f32>().unwrap();
-    values
-        .into_iter()
-        .zip(logits.chunks_exact(num_moves))
-        .map(|(value, row)| EvalOutput {
-            value,
-            policy_logits: row.to_vec(),
-        })
+    let (data, row_len) = model.forward_flat(xs);
+    assert_eq!(data.len(), states.len() * row_len);
+    let batch_data = Arc::new(data);
+    (0..states.len())
+        .map(|i| EvalOutput::new(Arc::clone(&batch_data), i * row_len, row_len))
         .collect()
 }
 

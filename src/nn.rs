@@ -531,6 +531,20 @@ impl PolicyValueNet {
         let vs = self.value_head.forward(bt);
         (ps, vs)
     }
+
+    pub(crate) fn forward_flat(&self, xs: Tensor<4>) -> (Vec<f32>, usize) {
+        let batch_size = xs.dims()[0];
+        let (ps, vs) = self.forward(xs);
+        let [v_batch] = vs.dims();
+        let [p_batch, num_moves] = ps.dims();
+        assert_eq!(v_batch, batch_size);
+        assert_eq!(p_batch, batch_size);
+        let row_len = 1 + num_moves;
+        let combined = Tensor::cat(vec![vs.reshape([batch_size, 1]), ps], 1);
+        let data = combined.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(data.len(), batch_size * row_len);
+        (data, row_len)
+    }
 }
 
 #[cfg(test)]
@@ -829,6 +843,42 @@ mod tests {
             let (ps, vs) = net.forward(xs.clone());
             assert_eq!(ps.dims(), [2, 17]);
             assert_eq!(vs.dims(), [2]);
+        }
+    }
+
+    #[test]
+    fn test_policy_value_net_forward_flat_matches_forward() {
+        let dev = Device::flex();
+        let los_alamos = presets::los_alamos();
+        let empty = BoardSquare::<6, 6>::default();
+        let num_moves = 17;
+        let net = PolicyValueNet::new(6, 6, num_moves, NNConfig::default(), &dev);
+
+        let single: [(&BoardSquare<6, 6>, Player); 1] = [(&los_alamos, Player::White)];
+        let multi: [(&BoardSquare<6, 6>, Player); 3] = [
+            (&los_alamos, Player::White),
+            (&los_alamos, Player::Black),
+            (&empty, Player::White),
+        ];
+
+        for batch in [single.as_slice(), multi.as_slice()] {
+            let xs = boards_to_tensor(batch.iter().copied(), &dev);
+            let (ps, vs) = net.forward(xs.clone());
+            let expected_values = vs.into_data().try_to_vec::<f32>().unwrap();
+            let expected_logits = ps.into_data().try_to_vec::<f32>().unwrap();
+
+            let (flat, row_len) = net.forward_flat(xs);
+            assert_eq!(row_len, 1 + num_moves);
+            assert_eq!(flat.len(), batch.len() * row_len);
+
+            for i in 0..batch.len() {
+                let row = &flat[i * row_len..(i + 1) * row_len];
+                assert_eq!(row[0], expected_values[i]);
+                assert_eq!(
+                    &row[1..],
+                    &expected_logits[i * num_moves..(i + 1) * num_moves]
+                );
+            }
         }
     }
 
