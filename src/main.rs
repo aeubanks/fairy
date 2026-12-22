@@ -409,6 +409,12 @@ struct NnAiArgs {
     training_steps_per_epoch: NonZeroUsize,
     #[arg(
         long,
+        default_value_t = nn_ai::DEFAULT_REPLAY_BUFFER_CAPACITY,
+        help = "Maximum number of training positions kept in the replay buffer"
+    )]
+    replay_buffer_capacity: NonZeroUsize,
+    #[arg(
+        long,
         default_value_t = nn_ai::DEFAULT_INFERENCE_BATCH_SIZE,
         help = "Max batch size for GPU leaf inference"
     )]
@@ -452,6 +458,7 @@ impl NnAiArgs {
             playout_cap,
             batch_size: self.batch_size,
             training_steps_per_epoch: self.training_steps_per_epoch,
+            replay_buffer_capacity: self.replay_buffer_capacity,
             inference_batch_size: self.inference_batch_size,
             num_workers: self.num_workers,
             nn_config_overrides: self.nn.to_overrides(),
@@ -712,6 +719,11 @@ mod tests {
             nn_ai::DEFAULT_TRAINING_STEPS_PER_EPOCH
         );
         assert_eq!(
+            defaults.replay_buffer_capacity,
+            nn_ai::DEFAULT_REPLAY_BUFFER_CAPACITY
+        );
+        assert_eq!(defaults.replay_buffer_capacity.get(), 100_000);
+        assert_eq!(
             defaults.inference_batch_size,
             nn_ai::DEFAULT_INFERENCE_BATCH_SIZE
         );
@@ -725,6 +737,8 @@ mod tests {
             "32",
             "--training-steps-per-epoch",
             "16",
+            "--replay-buffer-capacity",
+            "25000",
             "--inference-batch-size",
             "64",
             "--num-workers",
@@ -736,6 +750,7 @@ mod tests {
         assert_eq!(custom.playout_cap, nn_ai::PlayoutCap::fixed(nz(50)));
         assert_eq!(custom.batch_size.get(), 32);
         assert_eq!(custom.training_steps_per_epoch.get(), 16);
+        assert_eq!(custom.replay_buffer_capacity.get(), 25_000);
         assert_eq!(custom.inference_batch_size.get(), 64);
         assert_eq!(custom.num_workers.map(NonZeroUsize::get), Some(8));
         assert_eq!(custom.device, ComputeDevice::Cuda(1));
@@ -782,6 +797,8 @@ mod tests {
             &["--batch-size=-1"],
             &["--training-steps-per-epoch", "0"],
             &["--training-steps-per-epoch=-1"],
+            &["--replay-buffer-capacity", "0"],
+            &["--replay-buffer-capacity=-1"],
             &["--inference-batch-size", "0"],
             &["--inference-batch-size=-1"],
             &["--num-workers", "0"],

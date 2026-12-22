@@ -27,21 +27,20 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-const REPLAY_BUFFER_CAPACITY: usize = 100_000;
 const CHECKPOINT_INTERVAL_EPOCHS: usize = 5;
 const EVAL_INTERVAL_EPOCHS: usize = 10;
 const EVAL_GAMES: usize = 20;
 pub const DEFAULT_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 pub const DEFAULT_TRAINING_STEPS_PER_EPOCH: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+pub const DEFAULT_REPLAY_BUFFER_CAPACITY: NonZeroUsize = NonZeroUsize::new(100_000).unwrap();
 
 struct ReplayBuffer<const W: usize, const H: usize> {
     examples: VecDeque<MctsExample<W, H>>,
-    capacity: usize,
+    capacity: NonZeroUsize,
 }
 
 impl<const W: usize, const H: usize> ReplayBuffer<W, H> {
-    fn new(capacity: usize) -> Self {
-        assert!(capacity > 0, "replay buffer capacity must be positive");
+    fn new(capacity: NonZeroUsize) -> Self {
         Self {
             examples: VecDeque::new(),
             capacity,
@@ -57,12 +56,12 @@ impl<const W: usize, const H: usize> ReplayBuffer<W, H> {
     }
 
     fn capacity(&self) -> usize {
-        self.capacity
+        self.capacity.get()
     }
 
     fn push(&mut self, examples: impl IntoIterator<Item = MctsExample<W, H>>) {
         for example in examples {
-            if self.examples.len() == self.capacity {
+            if self.examples.len() == self.capacity.get() {
                 self.examples.pop_front();
             }
             self.examples.push_back(example);
@@ -1012,6 +1011,7 @@ pub struct TrainAiConfig {
     pub playout_cap: PlayoutCap,
     pub batch_size: NonZeroUsize,
     pub training_steps_per_epoch: NonZeroUsize,
+    pub replay_buffer_capacity: NonZeroUsize,
     pub inference_batch_size: NonZeroUsize,
     pub num_workers: Option<NonZeroUsize>,
     pub nn_config_overrides: NNConfigOverrides,
@@ -1030,6 +1030,7 @@ pub fn train_ai(config: TrainAiConfig) {
         playout_cap,
         batch_size,
         training_steps_per_epoch,
+        replay_buffer_capacity,
         inference_batch_size,
         num_workers,
         nn_config_overrides,
@@ -1039,6 +1040,7 @@ pub fn train_ai(config: TrainAiConfig) {
         .unwrap_or_else(|err| panic!("{err}"));
     info!("device: {compute_device}");
     info!("playout cap: {playout_cap}");
+    info!("replay buffer capacity: {replay_buffer_capacity}");
     info!("NN config: {nn_config:?}");
 
     let mut stats_file = stats_path.map(|p| {
@@ -1071,7 +1073,7 @@ pub fn train_ai(config: TrainAiConfig) {
         info!("loading weights from {load:?}");
         mcts.load_vars(load);
     }
-    let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
+    let mut replay_buffer = ReplayBuffer::new(replay_buffer_capacity);
     let mut run_summary = TrainingRunSummary::default();
     let train_timer = Timer::new();
     let mut epoch_timer = Timer::new();
@@ -1241,7 +1243,7 @@ mod tests {
         };
 
         let mut rng = StdRng::seed_from_u64(42);
-        let mut buf = ReplayBuffer::<1, 2>::new(3);
+        let mut buf = ReplayBuffer::<1, 2>::new(nz(3));
         assert!(buf.is_empty());
 
         // Clamps batch size to buffer length when len < batch_size.
@@ -1302,7 +1304,7 @@ mod tests {
         let batch_size = params.batch_size;
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         assert!(mcts.optim.to_record().is_empty());
-        let mut replay_buffer = ReplayBuffer::new(256);
+        let mut replay_buffer = ReplayBuffer::new(nz(256));
 
         let (before_v, _) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
         let (trained, stats) = train_one_epoch(mcts, &state, &mut replay_buffer);
@@ -1460,7 +1462,7 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
-        let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
+        let mut replay_buffer = ReplayBuffer::new(DEFAULT_REPLAY_BUFFER_CAPACITY);
 
         let (_trained, stats) = train_one_epoch(mcts, &state, &mut replay_buffer);
         assert_eq!(stats.white_wins, 0);
@@ -1490,7 +1492,7 @@ mod tests {
             ]),
             player: Player::White,
         };
-        let mut white_buf = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
+        let mut white_buf = ReplayBuffer::new(DEFAULT_REPLAY_BUFFER_CAPACITY);
         let (_, white_stats) = train_one_epoch(
             Mcts::with_params(ComputeDevice::Cpu, params.clone()),
             &white_win_state,
@@ -1504,7 +1506,7 @@ mod tests {
         assert_eq!(white_buf.len(), white_stats.positions_generated);
 
         let draw_state = forced_cycle_state();
-        let mut draw_buf = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
+        let mut draw_buf = ReplayBuffer::new(DEFAULT_REPLAY_BUFFER_CAPACITY);
         let (_, draw_stats) = train_one_epoch(
             Mcts::with_params(
                 ComputeDevice::Cpu,
@@ -1545,7 +1547,7 @@ mod tests {
         assert_eq!(game1.examples.len(), 2);
         assert_eq!(game2.examples.len(), 2);
 
-        let mut replay_buffer = ReplayBuffer::new(16);
+        let mut replay_buffer = ReplayBuffer::new(nz(16));
         let train_device = mcts.device.clone().autodiff();
         let mut model = mcts.model;
         let mut optim = mcts.optim;
@@ -1588,7 +1590,7 @@ mod tests {
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         let (before_v, _) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
-        let mut replay_buffer = ReplayBuffer::new(REPLAY_BUFFER_CAPACITY);
+        let mut replay_buffer = ReplayBuffer::new(DEFAULT_REPLAY_BUFFER_CAPACITY);
 
         let mut called = 0;
         let mcts = mcts.train_epochs(&state, &mut replay_buffer, 0, |_, _, _| {
@@ -1636,7 +1638,7 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
-        let mut replay_buffer = ReplayBuffer::new(256);
+        let mut replay_buffer = ReplayBuffer::new(nz(256));
 
         let trainer_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = mcts.train_epochs(&state, &mut replay_buffer, 3, |epoch, _, _| {
@@ -1647,7 +1649,7 @@ mod tests {
         }));
         assert!(trainer_panic.is_err());
 
-        let mut guard_buf = ReplayBuffer::<1, 3>::new(16);
+        let mut guard_buf = ReplayBuffer::<1, 3>::new(nz(16));
         let replay = Mutex::new(SharedReplay {
             buffer: &mut guard_buf,
             pending: PendingEpochGames::default(),
@@ -1714,7 +1716,7 @@ mod tests {
             ..MctsParams::for_testing()
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
-        let mut replay_buffer = ReplayBuffer::new(256);
+        let mut replay_buffer = ReplayBuffer::new(nz(256));
 
         let search_guard = TempFileGuard::new_bpk("mcts_search_save_load_after_train");
         let trained = mcts.train_epochs(&state, &mut replay_buffer, 1, |_, _, epoch_model| {
@@ -1844,7 +1846,7 @@ mod tests {
         };
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
         let (before_v, _) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
-        let mut replay_buffer = ReplayBuffer::new(256);
+        let mut replay_buffer = ReplayBuffer::new(nz(256));
 
         // Zero-epoch no-op leaves buffer, optimizer, and weights untouched.
         let mut called = 0;
@@ -1931,7 +1933,7 @@ mod tests {
 
         // Case 1: Panic inside on_epoch closes the batch queue and joins workers without deadlock.
         let mcts = Mcts::with_params(ComputeDevice::Cpu, params.clone());
-        let mut replay_buffer = ReplayBuffer::new(256);
+        let mut replay_buffer = ReplayBuffer::new(nz(256));
         let started = std::time::Instant::now();
         let on_epoch_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = mcts.train_epochs_batched(
@@ -1968,7 +1970,7 @@ mod tests {
             },
         );
         mcts.all_possible_moves_idx.clear();
-        let mut replay_buffer = ReplayBuffer::new(256);
+        let mut replay_buffer = ReplayBuffer::new(nz(256));
         let mut on_epoch_calls = 0;
         let started = std::time::Instant::now();
         let worker_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2039,7 +2041,7 @@ mod tests {
             // 1. Randomized playout cap records a subset of plies while avg_game_length stays exact.
             let state = opposing_kings_state::<1, 3>();
             let cap = PlayoutCap::randomized(nz(4), nz(1), 0.25).unwrap();
-            let mut buf = ReplayBuffer::new(256);
+            let mut buf = ReplayBuffer::new(nz(256));
             let mut stats_out = None;
             let _ = run(
                 make_mcts(12, cap, 4),
@@ -2060,7 +2062,7 @@ mod tests {
 
             // 2. Low full_search_prob waits until at least one position is recorded across 0-example games.
             let low_prob_cap = PlayoutCap::randomized(nz(4), nz(1), 0.15).unwrap();
-            let mut low_buf = ReplayBuffer::new(256);
+            let mut low_buf = ReplayBuffer::new(nz(256));
             let mut total_positions = 0;
             let _ = run(
                 make_mcts(1, low_prob_cap, 2),
@@ -2086,7 +2088,7 @@ mod tests {
                 )]),
                 player: Player::Black,
             };
-            let mut term_buf = ReplayBuffer::new(16);
+            let mut term_buf = ReplayBuffer::new(nz(16));
             let term_mcts = run(
                 make_mcts(1, cap, 2),
                 &terminal,
@@ -2233,7 +2235,7 @@ mod tests {
         let mut mcts = Mcts::<1, 3>::with_params(ComputeDevice::Cuda(0), params);
         mcts.load_vars(&cpu_ckpt);
         let (before_v, _) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
-        let mut replay_buffer = ReplayBuffer::new(256);
+        let mut replay_buffer = ReplayBuffer::new(nz(256));
         let trained_ckpt = TempFileGuard::new_bpk("cuda_e2e_trained_ckpt");
 
         let mut seen_epochs = Vec::new();
