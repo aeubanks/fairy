@@ -313,8 +313,9 @@ pub(super) fn eval_vs_random<const W: usize, const H: usize>(
 }
 
 pub(super) fn eval_match<const W: usize, const H: usize>(
-    config: SearchConfig<'_>,
+    config_a: SearchConfig<'_>,
     model_a: &PolicyValueNet,
+    config_b: SearchConfig<'_>,
     model_b: &PolicyValueNet,
     device: &Device,
     exec: EvalExecution,
@@ -337,8 +338,8 @@ pub(super) fn eval_match<const W: usize, const H: usize>(
     let num_games = openings.len() * 2;
     let results = match exec {
         EvalExecution::Direct { num_workers } => run_parallel_games(num_games, num_workers, |g| {
-            let search_a = MctsSearch::direct(config, model_a, device);
-            let search_b = MctsSearch::direct(config, model_b, device);
+            let search_a = MctsSearch::direct(config_a, model_a, device);
+            let search_b = MctsSearch::direct(config_b, model_b, device);
             play_one(g, &search_a, &search_b).expect("Direct evaluator cannot stop")
         }),
         EvalExecution::Batched {
@@ -351,8 +352,8 @@ pub(super) fn eval_match<const W: usize, const H: usize>(
             inference_batch_size,
             num_workers,
             |g, worker| {
-                let search_a = MctsSearch::batched(config, worker, 0);
-                let search_b = MctsSearch::batched(config, worker, 1);
+                let search_a = MctsSearch::batched(config_a, worker, 0);
+                let search_b = MctsSearch::batched(config_b, worker, 1);
                 play_one(g, &search_a, &search_b)
             },
         ),
@@ -443,7 +444,8 @@ pub struct MatchConfig {
     pub model_a_path: PathBuf,
     pub model_b_path: PathBuf,
     pub num_games: usize,
-    pub num_rollouts_per_state: NonZeroUsize,
+    pub rollouts_a: NonZeroUsize,
+    pub rollouts_b: NonZeroUsize,
     pub exploration_factor: f32,
     pub opening_plies: usize,
     pub seed: Option<u64>,
@@ -472,10 +474,11 @@ pub fn play_match(config: MatchConfig) {
     );
     match exec {
         EvalExecution::Direct { num_workers } => info!(
-            "match device={}, seed={seed}, games={}, rollouts={}, exploration={}, opening_plies={}, workers={}",
+            "match device={}, seed={seed}, games={}, rollouts_a={}, rollouts_b={}, exploration={}, opening_plies={}, workers={}",
             config.device,
             config.num_games,
-            config.num_rollouts_per_state,
+            config.rollouts_a,
+            config.rollouts_b,
             config.exploration_factor,
             config.opening_plies,
             num_workers
@@ -486,10 +489,11 @@ pub fn play_match(config: MatchConfig) {
             inference_batch_size,
             num_workers,
         } => info!(
-            "match device={}, seed={seed}, games={}, rollouts={}, exploration={}, opening_plies={}, inference_batch_size={}, workers={}",
+            "match device={}, seed={seed}, games={}, rollouts_a={}, rollouts_b={}, exploration={}, opening_plies={}, inference_batch_size={}, workers={}",
             config.device,
             config.num_games,
-            config.num_rollouts_per_state,
+            config.rollouts_a,
+            config.rollouts_b,
             config.exploration_factor,
             config.opening_plies,
             inference_batch_size,
@@ -513,10 +517,15 @@ pub fn play_match(config: MatchConfig) {
     let model_b = load_model::<6, 6>(&config.model_b_path, num_moves, &device);
     info!("model B config: {:?}", model_b.config());
 
-    let search_config = SearchConfig {
+    let search_config_a = SearchConfig {
         all_possible_moves_idx: &all_possible_moves_idx,
         exploration_factor: config.exploration_factor,
-        num_rollouts_per_state: config.num_rollouts_per_state.get(),
+        num_rollouts_per_state: config.rollouts_a.get(),
+    };
+    let search_config_b = SearchConfig {
+        all_possible_moves_idx: &all_possible_moves_idx,
+        exploration_factor: config.exploration_factor,
+        num_rollouts_per_state: config.rollouts_b.get(),
     };
 
     let mut rng = StdRng::seed_from_u64(seed);
@@ -528,7 +537,15 @@ pub fn play_match(config: MatchConfig) {
     );
 
     let timer = Timer::new();
-    let stats = eval_match(search_config, &model_a, &model_b, &device, exec, &openings);
+    let stats = eval_match(
+        search_config_a,
+        &model_a,
+        search_config_b,
+        &model_b,
+        &device,
+        exec,
+        &openings,
+    );
     let elapsed = timer.elapsed();
 
     let overall = stats.overall();
@@ -538,8 +555,16 @@ pub fn play_match(config: MatchConfig) {
         None if score >= 1.0 => "+inf".to_string(),
         None => "-inf".to_string(),
     };
-    println!("Model A: {}", config.model_a_path.display());
-    println!("Model B: {}", config.model_b_path.display());
+    println!(
+        "Model A: {} ({} rollouts)",
+        config.model_a_path.display(),
+        config.rollouts_a,
+    );
+    println!(
+        "Model B: {} ({} rollouts)",
+        config.model_b_path.display(),
+        config.rollouts_b,
+    );
     println!(
         "Result (A vs B, {} games): W={} D={} L={} score={:.3} elo={}",
         stats.games(),
@@ -767,6 +792,7 @@ mod tests {
             let stats = eval_match(
                 ts_a.search_config(),
                 &ts_a.model,
+                ts_b.search_config(),
                 &ts_b.model,
                 &ts_a.device,
                 EvalExecution::Direct { num_workers: None },
@@ -907,6 +933,7 @@ mod tests {
         let stats = eval_match(
             search_config,
             &loaded_a,
+            search_config,
             &loaded_b,
             &device,
             EvalExecution::Direct { num_workers: None },
@@ -964,6 +991,7 @@ mod tests {
         let stats = eval_match(
             search_config,
             &loaded_a,
+            search_config,
             &loaded_b,
             &device,
             EvalExecution::Direct { num_workers: None },
@@ -1318,13 +1346,15 @@ mod tests {
         let moves_1x3 = all_possible_moves_idx(1, 3);
         let m1_a = PolicyValueNet::new(1, 3, moves_1x3.len(), cfg_a, &device);
         let m1_b = PolicyValueNet::new(1, 3, moves_1x3.len(), cfg_b, &device);
+        let forced_config = SearchConfig {
+            all_possible_moves_idx: &moves_1x3,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+        };
         let forced_stats = eval_match(
-            SearchConfig {
-                all_possible_moves_idx: &moves_1x3,
-                exploration_factor: 1.0,
-                num_rollouts_per_state: 4,
-            },
+            forced_config,
             &m1_a,
+            forced_config,
             &m1_b,
             &device,
             EvalExecution::Batched {
@@ -1369,6 +1399,7 @@ mod tests {
             eval_match(
                 search_config,
                 &model_a,
+                search_config,
                 &model_b,
                 &device,
                 EvalExecution::Batched {
@@ -1380,6 +1411,7 @@ mod tests {
             eval_match(
                 search_config,
                 &model_a,
+                search_config,
                 &model_b,
                 &device,
                 EvalExecution::Direct {
@@ -1399,6 +1431,7 @@ mod tests {
         let stats = eval_match(
             search_config,
             &model_a,
+            search_config,
             &model_b,
             &device,
             EvalExecution::Batched {
@@ -1412,6 +1445,78 @@ mod tests {
         assert_eq!(stats.as_black.games(), 3);
         assert!(stats.total_plies >= 6);
         assert!((0.0..=1.0).contains(&stats.score()));
+    }
+
+    #[test]
+    fn test_eval_match_asymmetric_rollouts() {
+        let device = Device::flex();
+        let moves_idx = all_possible_moves_idx(3, 3);
+        let model = PolicyValueNet::new(3, 3, moves_idx.len(), tiny_nn_config(6, 0), &device);
+        let config_a = SearchConfig {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 1,
+        };
+        let config_b = SearchConfig {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 12,
+        };
+        let openings = generate_openings(
+            &opposing_kings_state::<3, 3>(),
+            3,
+            2,
+            &mut StdRng::seed_from_u64(41),
+        );
+
+        let search_a = MctsSearch::direct(config_a, &model, &device);
+        let search_b = MctsSearch::direct(config_b, &model, &device);
+        let mut expected = MatchStats::default();
+        for opening in &openings {
+            let (outcome, plies) = play_match_game(&search_a, &search_b, opening).unwrap();
+            expected.record(outcome, Player::White, plies);
+            let (outcome, plies) = play_match_game(&search_b, &search_a, opening).unwrap();
+            expected.record(outcome, Player::Black, plies);
+        }
+
+        let direct_exec = EvalExecution::Direct {
+            num_workers: Some(nz(2)),
+        };
+        let batched_single_exec = EvalExecution::Batched {
+            inference_batch_size: nz(1),
+            num_workers: nz(1),
+        };
+        for exec in [direct_exec, batched_single_exec] {
+            let stats = eval_match(config_a, &model, config_b, &model, &device, exec, &openings);
+            assert_eq!(stats, expected);
+
+            let swapped = eval_match(config_b, &model, config_a, &model, &device, exec, &openings);
+            assert_eq!(stats.as_white.wins, swapped.as_black.losses);
+            assert_eq!(stats.as_white.losses, swapped.as_black.wins);
+            assert_eq!(stats.as_white.draws, swapped.as_black.draws);
+            assert_eq!(stats.as_black.wins, swapped.as_white.losses);
+            assert_eq!(stats.as_black.losses, swapped.as_white.wins);
+            assert_eq!(stats.as_black.draws, swapped.as_white.draws);
+            assert_eq!(stats.total_plies, swapped.total_plies);
+        }
+
+        let multi = eval_match(
+            config_a,
+            &model,
+            config_b,
+            &model,
+            &device,
+            EvalExecution::Batched {
+                inference_batch_size: nz(2),
+                num_workers: nz(4),
+            },
+            &openings,
+        );
+        assert_eq!(multi.games(), 6);
+        assert_eq!(multi.as_white.games(), 3);
+        assert_eq!(multi.as_black.games(), 3);
+        assert!(multi.total_plies >= 6);
+        assert!((0.0..=1.0).contains(&multi.score()));
     }
 
     #[test]

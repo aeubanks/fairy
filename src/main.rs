@@ -361,6 +361,71 @@ impl NnArgs {
     }
 }
 
+#[derive(Args, Debug, PartialEq)]
+struct NnMatchArgs {
+    model_a: PathBuf,
+    model_b: PathBuf,
+    #[arg(long, default_value = "40", value_parser = parse_positive_even_usize)]
+    num_games: usize,
+    #[arg(
+        long,
+        default_value = "100",
+        help = "Default MCTS rollouts per move for both models"
+    )]
+    num_rollouts_per_state: NonZeroUsize,
+    #[arg(
+        long,
+        help = "MCTS rollouts per move for model A (overrides --num-rollouts-per-state)"
+    )]
+    rollouts_a: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        help = "MCTS rollouts per move for model B (overrides --num-rollouts-per-state)"
+    )]
+    rollouts_b: Option<NonZeroUsize>,
+    #[arg(long, default_value = "1.0", value_parser = parse_non_negative_finite_f32)]
+    exploration_factor: f32,
+    #[arg(long, default_value = "4")]
+    opening_plies: usize,
+    #[arg(long)]
+    seed: Option<u64>,
+    #[arg(
+        long,
+        default_value_t = ComputeDevice::Cpu,
+        help = "Compute device (cpu, flex, cuda, cuda:<N>)"
+    )]
+    device: ComputeDevice,
+    #[arg(
+        long,
+        default_value_t = nn_ai::DEFAULT_INFERENCE_BATCH_SIZE,
+        help = "Max batch size for GPU leaf inference"
+    )]
+    inference_batch_size: NonZeroUsize,
+    #[arg(
+        long,
+        help = "Number of concurrent game workers [default: CPU cores on cpu, 2*inference-batch-size on cuda]"
+    )]
+    num_workers: Option<NonZeroUsize>,
+}
+
+impl NnMatchArgs {
+    fn into_config(self) -> nn_ai::MatchConfig {
+        nn_ai::MatchConfig {
+            model_a_path: self.model_a,
+            model_b_path: self.model_b,
+            num_games: self.num_games,
+            rollouts_a: self.rollouts_a.unwrap_or(self.num_rollouts_per_state),
+            rollouts_b: self.rollouts_b.unwrap_or(self.num_rollouts_per_state),
+            exploration_factor: self.exploration_factor,
+            opening_plies: self.opening_plies,
+            seed: self.seed,
+            device: self.device,
+            inference_batch_size: self.inference_batch_size,
+            num_workers: self.num_workers,
+        }
+    }
+}
+
 #[derive(Args, Debug, Default, PartialEq)]
 struct PlayArgs {
     #[arg(long = "cpu", short, group = "opponent")]
@@ -513,37 +578,7 @@ enum Command {
         #[command(flatten)]
         nn: NnArgs,
     },
-    NnMatch {
-        model_a: PathBuf,
-        model_b: PathBuf,
-        #[arg(long, default_value = "40", value_parser = parse_positive_even_usize)]
-        num_games: usize,
-        #[arg(long, default_value = "100")]
-        num_rollouts_per_state: NonZeroUsize,
-        #[arg(long, default_value = "1.0", value_parser = parse_non_negative_finite_f32)]
-        exploration_factor: f32,
-        #[arg(long, default_value = "4")]
-        opening_plies: usize,
-        #[arg(long)]
-        seed: Option<u64>,
-        #[arg(
-            long,
-            default_value_t = ComputeDevice::Cpu,
-            help = "Compute device (cpu, flex, cuda, cuda:<N>)"
-        )]
-        device: ComputeDevice,
-        #[arg(
-            long,
-            default_value_t = nn_ai::DEFAULT_INFERENCE_BATCH_SIZE,
-            help = "Max batch size for GPU leaf inference"
-        )]
-        inference_batch_size: NonZeroUsize,
-        #[arg(
-            long,
-            help = "Number of concurrent game workers [default: CPU cores on cpu, 2*inference-batch-size on cuda]"
-        )]
-        num_workers: Option<NonZeroUsize>,
-    },
+    NnMatch(NnMatchArgs),
     Play(PlayArgs),
 }
 
@@ -618,29 +653,7 @@ fn main() -> std::io::Result<()> {
             nn_config_overrides: nn.to_overrides(),
             device,
         }),
-        NnMatch {
-            model_a,
-            model_b,
-            num_games,
-            num_rollouts_per_state,
-            exploration_factor,
-            opening_plies,
-            seed,
-            device,
-            inference_batch_size,
-            num_workers,
-        } => nn_ai::play_match(nn_ai::MatchConfig {
-            model_a_path: model_a,
-            model_b_path: model_b,
-            num_games,
-            num_rollouts_per_state,
-            exploration_factor,
-            opening_plies,
-            seed,
-            device,
-            inference_batch_size,
-            num_workers,
-        }),
+        NnMatch(args) => nn_ai::play_match(args.into_config()),
         Play(args) => play_game(args)?,
     }
 
@@ -730,44 +743,28 @@ mod tests {
                     .chain(extra.iter().copied()),
             )
         };
-
-        let Command::NnMatch {
-            model_a,
-            model_b,
-            num_games,
-            num_rollouts_per_state,
-            exploration_factor,
-            opening_plies,
-            seed,
-            device,
-            inference_batch_size,
-            num_workers,
-        } = parse(&[]).unwrap().command
-        else {
-            panic!("expected NnMatch command");
+        let parse_config = |extra: &[&str]| match parse(extra).unwrap().command {
+            Command::NnMatch(args) => args.into_config(),
+            _ => panic!("expected NnMatch command"),
         };
-        assert_eq!(model_a, PathBuf::from("a.bpk"));
-        assert_eq!(model_b, PathBuf::from("b.bpk"));
-        assert_eq!(num_games, 40);
-        assert_eq!(num_rollouts_per_state.get(), 100);
-        assert_eq!(exploration_factor, 1.0);
-        assert_eq!(opening_plies, 4);
-        assert_eq!(seed, None);
-        assert_eq!(device, ComputeDevice::Cpu);
-        assert_eq!(inference_batch_size, nn_ai::DEFAULT_INFERENCE_BATCH_SIZE);
-        assert_eq!(num_workers, None);
 
-        let Command::NnMatch {
-            num_games,
-            num_rollouts_per_state,
-            exploration_factor,
-            opening_plies,
-            seed,
-            device,
-            inference_batch_size,
-            num_workers,
-            ..
-        } = parse(&[
+        let defaults = parse_config(&[]);
+        assert_eq!(defaults.model_a_path, PathBuf::from("a.bpk"));
+        assert_eq!(defaults.model_b_path, PathBuf::from("b.bpk"));
+        assert_eq!(defaults.num_games, 40);
+        assert_eq!(defaults.rollouts_a.get(), 100);
+        assert_eq!(defaults.rollouts_b.get(), 100);
+        assert_eq!(defaults.exploration_factor, 1.0);
+        assert_eq!(defaults.opening_plies, 4);
+        assert_eq!(defaults.seed, None);
+        assert_eq!(defaults.device, ComputeDevice::Cpu);
+        assert_eq!(
+            defaults.inference_batch_size,
+            nn_ai::DEFAULT_INFERENCE_BATCH_SIZE
+        );
+        assert_eq!(defaults.num_workers, None);
+
+        let custom = parse_config(&[
             "--num-games",
             "10",
             "--num-rollouts-per-state",
@@ -784,25 +781,62 @@ mod tests {
             "64",
             "--num-workers",
             "16",
-        ])
-        .unwrap()
-        .command
-        else {
-            panic!("expected NnMatch command");
-        };
-        assert_eq!(num_games, 10);
-        assert_eq!(num_rollouts_per_state.get(), 25);
-        assert_eq!(exploration_factor, 0.0);
-        assert_eq!(opening_plies, 0);
-        assert_eq!(seed, Some(99));
-        assert_eq!(device, ComputeDevice::Cuda(2));
-        assert_eq!(inference_batch_size.get(), 64);
-        assert_eq!(num_workers.map(NonZeroUsize::get), Some(16));
+        ]);
+        assert_eq!(custom.num_games, 10);
+        assert_eq!(custom.rollouts_a.get(), 25);
+        assert_eq!(custom.rollouts_b.get(), 25);
+        assert_eq!(custom.exploration_factor, 0.0);
+        assert_eq!(custom.opening_plies, 0);
+        assert_eq!(custom.seed, Some(99));
+        assert_eq!(custom.device, ComputeDevice::Cuda(2));
+        assert_eq!(custom.inference_batch_size.get(), 64);
+        assert_eq!(custom.num_workers.map(NonZeroUsize::get), Some(16));
+
+        for (extra, want_a, want_b) in [
+            (&[][..], 100, 100),
+            (&["--num-rollouts-per-state", "25"], 25, 25),
+            (&["--rollouts-a", "25", "--rollouts-b", "400"], 25, 400),
+            (&["--rollouts-a", "400"], 400, 100),
+            (&["--rollouts-b", "50"], 100, 50),
+            (
+                &["--num-rollouts-per-state", "200", "--rollouts-a", "50"],
+                50,
+                200,
+            ),
+            (
+                &["--num-rollouts-per-state", "200", "--rollouts-b", "50"],
+                200,
+                50,
+            ),
+            (
+                &[
+                    "--num-rollouts-per-state",
+                    "200",
+                    "--rollouts-a",
+                    "50",
+                    "--rollouts-b",
+                    "75",
+                ],
+                50,
+                75,
+            ),
+        ] {
+            let config = parse_config(extra);
+            assert_eq!(
+                (config.rollouts_a.get(), config.rollouts_b.get()),
+                (want_a, want_b),
+                "unexpected rollouts for {extra:?}"
+            );
+        }
 
         for invalid in [
             &["--num-games", "0"][..],
             &["--num-games", "3"],
             &["--num-rollouts-per-state", "0"],
+            &["--rollouts-a", "0"],
+            &["--rollouts-b", "0"],
+            &["--rollouts-a=-1"],
+            &["--rollouts-b=-1"],
             &["--exploration-factor=-0.1"],
             &["--exploration-factor=NaN"],
             &["--exploration-factor=inf"],

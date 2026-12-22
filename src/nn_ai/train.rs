@@ -2043,13 +2043,15 @@ mod tests {
 
         // 4. ComputeDevice::Cuda(0) eval_match.
         let trained_cuda_model = trained.model.valid();
+        let match_search_config = SearchConfig {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+        };
         let match_stats = eval_match(
-            SearchConfig {
-                all_possible_moves_idx: &moves_idx,
-                exploration_factor: 1.0,
-                num_rollouts_per_state: 4,
-            },
+            match_search_config,
             &cuda_model,
+            match_search_config,
             &trained_cuda_model,
             &cuda_dev,
             EvalExecution::for_device(ComputeDevice::Cuda(0), nz(2), None),
