@@ -7,7 +7,7 @@ use crate::moves;
 use crate::nn::{ComputeDevice, EncodedBoard, PolicyValueNet, encoded_boards_to_tensor};
 use crate::player::Player;
 use crate::timer::Timer;
-use burn::tensor::Device;
+use burn::tensor::{Device, Tensor};
 use log::info;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng, thread_rng};
@@ -60,20 +60,51 @@ fn bucketed_batch_size(actual_len: usize, max_batch_size: usize) -> usize {
         .min(max_batch_size)
 }
 
-pub(super) fn eval_batch_on_device(
+pub(super) struct InFlightEval {
+    combined: Tensor<2>,
+    actual_len: usize,
+}
+
+impl InFlightEval {
+    pub(super) fn submit(
+        model: &PolicyValueNet,
+        device: &Device,
+        boards: &[EncodedBoard],
+        max_batch_size: usize,
+    ) -> Self {
+        let padded_len = bucketed_batch_size(boards.len(), max_batch_size);
+        let xs = encoded_boards_to_tensor(boards, padded_len, (device, model.dtype()));
+        let combined = model.forward_combined(xs);
+        Self {
+            combined,
+            actual_len: boards.len(),
+        }
+    }
+
+    pub(super) fn finish(self) -> Vec<EvalOutput> {
+        let [batch_size, row_len] = self.combined.dims();
+        assert!(
+            self.actual_len <= batch_size,
+            "actual_len ({}) exceeds combined batch_size ({batch_size})",
+            self.actual_len
+        );
+        let data = self.combined.try_into_vec_as::<f32>().unwrap();
+        assert_eq!(data.len(), batch_size * row_len);
+        let batch_data = Arc::new(data);
+        (0..self.actual_len)
+            .map(|i| EvalOutput::new(Arc::clone(&batch_data), i * row_len, row_len))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+fn eval_batch_on_device(
     model: &PolicyValueNet,
     device: &Device,
     boards: &[EncodedBoard],
     max_batch_size: usize,
 ) -> Vec<EvalOutput> {
-    let padded_len = bucketed_batch_size(boards.len(), max_batch_size);
-    let xs = encoded_boards_to_tensor(boards, padded_len, (device, model.dtype()));
-    let (data, row_len) = model.forward_flat(xs);
-    assert_eq!(data.len(), padded_len * row_len);
-    let batch_data = Arc::new(data);
-    (0..boards.len())
-        .map(|i| EvalOutput::new(Arc::clone(&batch_data), i * row_len, row_len))
-        .collect()
+    InFlightEval::submit(model, device, boards, max_batch_size).finish()
 }
 
 fn run_batched_games<T: Send>(
@@ -117,9 +148,12 @@ fn run_batched_games<T: Send>(
             })
             .collect();
 
-        server.serve_all(|model_id, reqs| {
-            eval_batch_on_device(models[model_id], device, reqs, inference_batch_size.get())
-        });
+        server.serve_all_pipelined(
+            |model_id, reqs| {
+                InFlightEval::submit(models[model_id], device, reqs, inference_batch_size.get())
+            },
+            InFlightEval::finish,
+        );
         drop(server);
 
         let mut all_games = Vec::with_capacity(num_games);

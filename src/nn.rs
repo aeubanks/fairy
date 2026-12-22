@@ -612,16 +612,20 @@ impl PolicyValueNet {
         (ps, vs)
     }
 
-    pub(crate) fn forward_flat(&self, xs: Tensor<4>) -> (Vec<f32>, usize) {
+    pub(crate) fn forward_combined(&self, xs: Tensor<4>) -> Tensor<2> {
         assert_eq!(xs.dtype(), self.dtype());
         let batch_size = xs.dims()[0];
         let (ps, vs) = self.forward(xs);
         let [v_batch] = vs.dims();
-        let [p_batch, num_moves] = ps.dims();
+        let [p_batch, _num_moves] = ps.dims();
         assert_eq!(v_batch, batch_size);
         assert_eq!(p_batch, batch_size);
-        let row_len = 1 + num_moves;
-        let combined = Tensor::cat(vec![vs.reshape([batch_size, 1]), ps], 1);
+        Tensor::cat(vec![vs.reshape([batch_size, 1]), ps], 1)
+    }
+
+    pub(crate) fn forward_flat(&self, xs: Tensor<4>) -> (Vec<f32>, usize) {
+        let combined = self.forward_combined(xs);
+        let [batch_size, row_len] = combined.dims();
         let data = combined.try_into_vec_as::<f32>().unwrap();
         assert_eq!(data.len(), batch_size * row_len);
         (data, row_len)

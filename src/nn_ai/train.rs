@@ -2,7 +2,7 @@ use super::checkpoint::{
     checkpoint_path, resolve_train_nn_config, save_model, try_load_model_into,
 };
 use super::eval::{
-    DEFAULT_INFERENCE_BATCH_SIZE, EvalExecution, EvalStats, eval_batch_on_device, eval_vs_random,
+    DEFAULT_INFERENCE_BATCH_SIZE, EvalExecution, EvalStats, InFlightEval, eval_vs_random,
 };
 use super::game::{BoardState, GameOutcome, all_possible_moves_idx, flip_move_for_player};
 use super::mcts::{MctsExample, MctsSearch, PlayoutCap, SearchConfig};
@@ -904,7 +904,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                     let eval_model = infer_model
                         .as_ref()
                         .expect("infer_model must be populated at epoch start");
-                    server.serve_until(
+                    server.serve_until_pipelined(
                         || {
                             let state = replay
                                 .lock()
@@ -912,13 +912,14 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                             state.pending.is_ready(num_games_per_epoch)
                         },
                         |_model_id, reqs| {
-                            eval_batch_on_device(
+                            InFlightEval::submit(
                                 eval_model,
                                 &device,
                                 reqs,
                                 inference_batch_size.get(),
                             )
                         },
+                        InFlightEval::finish,
                     );
                 }
                 // Drop the inference copy before training to avoid retaining duplicate GPU weights.

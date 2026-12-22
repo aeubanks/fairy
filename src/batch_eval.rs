@@ -178,10 +178,19 @@ impl<Req, Resp> BatchQueue<Req, Resp> {
 struct BatchGuard<'a, Req, Resp> {
     queue: &'a BatchQueue<Req, Resp>,
     batches: VecDeque<PendingBatch<Req, Resp>>,
+    in_flight_replies: Option<Vec<Arc<ReplySlot<Resp>>>>,
+    ready_replies: Option<Vec<Arc<ReplySlot<Resp>>>>,
 }
 
 impl<Req, Resp> Drop for BatchGuard<'_, Req, Resp> {
     fn drop(&mut self) {
+        for slot in [&mut self.ready_replies, &mut self.in_flight_replies] {
+            if let Some(replies) = slot.take() {
+                for reply in replies {
+                    reply.deliver(Err(Stopped));
+                }
+            }
+        }
         for (_, _, replies) in self.batches.drain(..) {
             for reply in replies {
                 reply.deliver(Err(Stopped));
@@ -210,18 +219,43 @@ impl<Req, Resp> BatchServer<Req, Resp> {
             .worker_panicked
     }
 
+    #[cfg(test)]
     pub(crate) fn serve_all(&mut self, eval_batch: impl FnMut(usize, &[Req]) -> Vec<Resp>) {
         self.serve_until(|| false, eval_batch);
     }
 
+    #[cfg(test)]
     pub(crate) fn serve_until(
         &mut self,
-        mut should_pause: impl FnMut() -> bool,
+        should_pause: impl FnMut() -> bool,
         mut eval_batch: impl FnMut(usize, &[Req]) -> Vec<Resp>,
+    ) {
+        self.serve_until_pipelined(
+            should_pause,
+            |model_id, reqs| eval_batch(model_id, reqs),
+            |resps| resps,
+        );
+    }
+
+    pub(crate) fn serve_all_pipelined<InFlight>(
+        &mut self,
+        submit: impl FnMut(usize, &[Req]) -> InFlight,
+        finish: impl FnMut(InFlight) -> Vec<Resp>,
+    ) {
+        self.serve_until_pipelined(|| false, submit, finish);
+    }
+
+    pub(crate) fn serve_until_pipelined<InFlight>(
+        &mut self,
+        mut should_pause: impl FnMut() -> bool,
+        mut submit: impl FnMut(usize, &[Req]) -> InFlight,
+        mut finish: impl FnMut(InFlight) -> Vec<Resp>,
     ) {
         let mut guard = BatchGuard {
             queue: &self.queue,
             batches: VecDeque::new(),
+            in_flight_replies: None,
+            ready_replies: None,
         };
         let mut next_model = 0usize;
         let mut deadline: Option<Instant> = None;
@@ -303,21 +337,53 @@ impl<Req, Resp> BatchServer<Req, Resp> {
             }
             drop(state);
 
-            while let Some((model_id, reqs, _)) = guard.batches.front_mut() {
-                let model_id = *model_id;
-                let reqs = std::mem::take(reqs);
-                let resps = eval_batch(model_id, &reqs);
-                let expected = guard.batches.front().unwrap().2.len();
+            let Some((mut in_flight_model_id, first_reqs, first_replies)) =
+                guard.batches.pop_front()
+            else {
+                continue;
+            };
+            guard.in_flight_replies = Some(first_replies);
+            let mut in_flight = submit(in_flight_model_id, &first_reqs);
+            drop(first_reqs);
+
+            loop {
+                let resps = finish(in_flight);
+                let expected = guard.in_flight_replies.as_ref().unwrap().len();
                 assert_eq!(
                     resps.len(),
                     expected,
-                    "eval_batch returned {} responses for {} requests (model_id={model_id})",
+                    "finish returned {} responses for {} requests (model_id={in_flight_model_id})",
                     resps.len(),
                     expected
                 );
-                let (_, _, replies) = guard.batches.pop_front().unwrap();
-                for (reply, resp) in replies.into_iter().zip(resps) {
-                    reply.deliver(Ok(resp));
+                guard.ready_replies = guard.in_flight_replies.take();
+
+                let next_batch = guard.batches.pop_front().or_else(|| {
+                    if should_pause() {
+                        return None;
+                    }
+                    let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.closed {
+                        return None;
+                    }
+                    state.drain_full_model_batch(self.queue.max_batch_size, &mut next_model)
+                });
+
+                if let Some((next_model_id, next_reqs, next_replies)) = next_batch {
+                    guard.in_flight_replies = Some(next_replies);
+                    in_flight_model_id = next_model_id;
+                    in_flight = submit(next_model_id, &next_reqs);
+                    for (reply, resp) in guard.ready_replies.take().unwrap().into_iter().zip(resps)
+                    {
+                        reply.deliver(Ok(resp));
+                    }
+                    drop(next_reqs);
+                } else {
+                    for (reply, resp) in guard.ready_replies.take().unwrap().into_iter().zip(resps)
+                    {
+                        reply.deliver(Ok(resp));
+                    }
+                    break;
                 }
             }
         }
@@ -770,5 +836,250 @@ mod tests {
 
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(!server.worker_panicked());
+    }
+
+    #[test]
+    fn test_pipelined_overlap_ordering_and_pause() {
+        // Part 1: When 2 full batches are queued, submit(1) happens-before wake(0) and
+        // wake(0) happens-before finish(1).
+        let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 4, 2, LONG_TIMEOUT);
+        let queue = Arc::clone(&server.queue);
+        let batch_1_workers = workers.split_off(2);
+        let allow_batch_1 = Barrier::new(3);
+        let batch_1_submitted = AtomicBool::new(false);
+        let batch_0_woken = Barrier::new(3);
+        let mut submit_calls = 0usize;
+        let mut finish_calls = 0usize;
+
+        std::thread::scope(|s| {
+            let batch_0_handles: Vec<_> = workers
+                .into_iter()
+                .enumerate()
+                .map(|(i, worker)| {
+                    let batch_1_submitted = &batch_1_submitted;
+                    let batch_0_woken = &batch_0_woken;
+                    s.spawn(move || {
+                        let res = worker.infer(0, i);
+                        assert!(
+                            batch_1_submitted.load(Ordering::Acquire),
+                            "batch 1 must be submitted before batch 0 wakes"
+                        );
+                        batch_0_woken.wait();
+                        res
+                    })
+                })
+                .collect();
+            let batch_1_handles: Vec<_> = batch_1_workers
+                .into_iter()
+                .enumerate()
+                .map(|(i, worker)| {
+                    let allow_batch_1 = &allow_batch_1;
+                    s.spawn(move || {
+                        allow_batch_1.wait();
+                        worker.infer(0, i + 2)
+                    })
+                })
+                .collect();
+
+            server.serve_all_pipelined(
+                |model_id, reqs| {
+                    assert_eq!(model_id, 0);
+                    let batch_idx = submit_calls;
+                    submit_calls += 1;
+                    if batch_idx == 0 {
+                        allow_batch_1.wait();
+                    } else if batch_idx == 1 {
+                        batch_1_submitted.store(true, Ordering::Release);
+                    }
+                    (batch_idx, reqs.to_vec())
+                },
+                |(batch_idx, reqs)| {
+                    finish_calls += 1;
+                    if batch_idx == 0 {
+                        wait_until_pending(&queue, 2);
+                    } else if batch_idx == 1 {
+                        batch_0_woken.wait();
+                    }
+                    reqs.into_iter().map(|x| x + 100).collect()
+                },
+            );
+
+            for (i, h) in batch_0_handles
+                .into_iter()
+                .chain(batch_1_handles)
+                .enumerate()
+            {
+                assert_eq!(h.join().unwrap(), Ok(100 + i));
+            }
+        });
+
+        assert_eq!(submit_calls, 2);
+        assert_eq!(finish_calls, 2);
+        assert!(!server.worker_panicked());
+
+        // Part 2: should_pause() == true prevents launching queued batch 1, wakes batch 0,
+        // and preserves batch 1 in the queue for resume.
+        let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 4, 2, LONG_TIMEOUT);
+        let queue = Arc::clone(&server.queue);
+        let batch_1_workers = workers.split_off(2);
+        let allow_batch_1 = Barrier::new(3);
+        let pause = AtomicBool::new(false);
+        let mut submit_calls = 0usize;
+        let mut finish_calls = 0usize;
+
+        std::thread::scope(|s| {
+            let batch_0_handles: Vec<_> = workers
+                .into_iter()
+                .enumerate()
+                .map(|(i, worker)| s.spawn(move || worker.infer(0, 10 + i)))
+                .collect();
+            let batch_1_handles: Vec<_> = batch_1_workers
+                .into_iter()
+                .enumerate()
+                .map(|(i, worker)| {
+                    let allow_batch_1 = &allow_batch_1;
+                    s.spawn(move || {
+                        allow_batch_1.wait();
+                        worker.infer(0, 12 + i)
+                    })
+                })
+                .collect();
+
+            server.serve_until_pipelined(
+                || pause.load(Ordering::Acquire),
+                |_, reqs| {
+                    let batch_idx = submit_calls;
+                    submit_calls += 1;
+                    if batch_idx == 0 {
+                        allow_batch_1.wait();
+                    }
+                    (batch_idx, reqs.to_vec())
+                },
+                |(batch_idx, reqs)| {
+                    finish_calls += 1;
+                    if batch_idx == 0 {
+                        wait_until_pending(&queue, 2);
+                        pause.store(true, Ordering::Release);
+                    }
+                    reqs.into_iter().map(|x| x + 100).collect()
+                },
+            );
+
+            assert_eq!(submit_calls, 1);
+            assert_eq!(finish_calls, 1);
+            for (i, h) in batch_0_handles.into_iter().enumerate() {
+                assert_eq!(h.join().unwrap(), Ok(110 + i));
+            }
+            assert_eq!(queue.state.lock().unwrap().total_pending(), 2);
+
+            pause.store(false, Ordering::Release);
+            server.serve_all_pipelined(
+                |_, reqs| {
+                    submit_calls += 1;
+                    reqs.to_vec()
+                },
+                |reqs| {
+                    finish_calls += 1;
+                    reqs.into_iter().map(|x| x + 100).collect()
+                },
+            );
+
+            for (i, h) in batch_1_handles.into_iter().enumerate() {
+                assert_eq!(h.join().unwrap(), Ok(112 + i));
+            }
+        });
+
+        assert_eq!(submit_calls, 2);
+        assert_eq!(finish_calls, 2);
+        assert!(!server.worker_panicked());
+    }
+
+    #[test]
+    fn test_pipelined_panic_safety() {
+        // Case 1: Panic inside submit(k+1) while batch k is in ready_replies,
+        // batch k+1 is in in_flight_replies, and another worker is queued.
+        let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 5, 2, LONG_TIMEOUT);
+        let queue = Arc::clone(&server.queue);
+        let rest_workers = workers.split_off(2);
+        let allow_rest = Barrier::new(4);
+
+        std::thread::scope(|s| {
+            let mut handles: Vec<_> = workers
+                .into_iter()
+                .enumerate()
+                .map(|(i, worker)| s.spawn(move || worker.infer(0, i)))
+                .collect();
+            handles.extend(rest_workers.into_iter().enumerate().map(|(i, worker)| {
+                let allow_rest = &allow_rest;
+                s.spawn(move || {
+                    allow_rest.wait();
+                    worker.infer(0, i + 2)
+                })
+            }));
+
+            let mut submit_calls = 0usize;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                server.serve_all_pipelined(
+                    |_, reqs| {
+                        let batch_idx = submit_calls;
+                        submit_calls += 1;
+                        if batch_idx == 0 {
+                            allow_rest.wait();
+                            reqs.to_vec()
+                        } else {
+                            panic!("simulated submit(k+1) panic");
+                        }
+                    },
+                    |reqs| {
+                        wait_until_pending(&queue, 3);
+                        reqs
+                    },
+                );
+            }));
+            assert!(res.is_err());
+
+            for handle in handles {
+                assert_eq!(handle.join().unwrap(), Err(Stopped));
+            }
+        });
+
+        // Case 2: Panic inside finish wakes both in-flight and queued workers with Err(Stopped).
+        let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 4, 2, LONG_TIMEOUT);
+        let queue = Arc::clone(&server.queue);
+        let batch_1_workers = workers.split_off(2);
+        let allow_batch_1 = Barrier::new(3);
+
+        std::thread::scope(|s| {
+            let mut handles: Vec<_> = workers
+                .into_iter()
+                .enumerate()
+                .map(|(i, worker)| s.spawn(move || worker.infer(0, i)))
+                .collect();
+            handles.extend(batch_1_workers.into_iter().enumerate().map(|(i, worker)| {
+                let allow_batch_1 = &allow_batch_1;
+                s.spawn(move || {
+                    allow_batch_1.wait();
+                    worker.infer(0, i + 2)
+                })
+            }));
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                server.serve_all_pipelined(
+                    |_, reqs| {
+                        allow_batch_1.wait();
+                        reqs.to_vec()
+                    },
+                    |_reqs| -> Vec<usize> {
+                        wait_until_pending(&queue, 2);
+                        panic!("simulated finish panic");
+                    },
+                );
+            }));
+            assert!(res.is_err());
+
+            for handle in handles {
+                assert_eq!(handle.join().unwrap(), Err(Stopped));
+            }
+        });
     }
 }
