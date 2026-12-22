@@ -4,7 +4,7 @@ use super::game::{
 };
 use crate::batch_eval::{BatchWorker, Stopped};
 use crate::board::Move;
-use crate::nn::{ComputeDevice, NNConfig, PolicyValueNet, boards_to_tensor};
+use crate::nn::{ComputeDevice, EncodedBoard, NNConfig, PolicyValueNet, boards_to_tensor};
 use burn::tensor::Device;
 use rand::distributions::Open01;
 use rand::{Rng, thread_rng};
@@ -242,13 +242,13 @@ impl EvalOutput {
     }
 }
 
-enum LeafEvaluator<'a, const W: usize, const H: usize> {
+enum LeafEvaluator<'a> {
     Direct {
         model: &'a PolicyValueNet,
         device: &'a Device,
     },
     Batched {
-        worker: &'a BatchWorker<BoardState<W, H>, EvalOutput>,
+        worker: &'a BatchWorker<EncodedBoard, EvalOutput>,
         model_id: usize,
     },
 }
@@ -262,7 +262,7 @@ pub(super) struct SearchConfig<'a> {
 
 pub(super) struct MctsSearch<'a, const W: usize, const H: usize> {
     config: SearchConfig<'a>,
-    evaluator: LeafEvaluator<'a, W, H>,
+    evaluator: LeafEvaluator<'a>,
 }
 
 impl<'a, const W: usize, const H: usize> MctsSearch<'a, W, H> {
@@ -279,7 +279,7 @@ impl<'a, const W: usize, const H: usize> MctsSearch<'a, W, H> {
 
     pub(super) fn batched(
         config: SearchConfig<'a>,
-        worker: &'a BatchWorker<BoardState<W, H>, EvalOutput>,
+        worker: &'a BatchWorker<EncodedBoard, EvalOutput>,
         model_id: usize,
     ) -> Self {
         Self {
@@ -305,7 +305,8 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
                 ))
             }
             LeafEvaluator::Batched { worker, model_id } => {
-                let output = worker.infer(model_id, state.clone())?;
+                let encoded = EncodedBoard::encode(&state.board, state.player);
+                let output = worker.infer(model_id, encoded)?;
                 Ok((
                     output.value(),
                     move_probabilities(

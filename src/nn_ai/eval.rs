@@ -4,7 +4,7 @@ use super::mcts::{EvalOutput, MctsSearch, SearchConfig};
 use crate::batch_eval::{BatchQueue, BatchWorker, DEFAULT_FLUSH_TIMEOUT, Stopped};
 use crate::board::{Board, Move, presets};
 use crate::moves;
-use crate::nn::{ComputeDevice, PolicyValueNet, boards_to_tensor};
+use crate::nn::{ComputeDevice, EncodedBoard, PolicyValueNet, encoded_boards_to_tensor};
 use crate::player::Player;
 use crate::timer::Timer;
 use burn::tensor::Device;
@@ -49,27 +49,27 @@ impl EvalExecution {
     }
 }
 
-pub(super) fn eval_batch_on_device<const W: usize, const H: usize>(
+pub(super) fn eval_batch_on_device(
     model: &PolicyValueNet,
     device: &Device,
-    states: &[BoardState<W, H>],
+    boards: &[EncodedBoard],
 ) -> Vec<EvalOutput> {
-    let xs = boards_to_tensor(states.iter().map(|s| (&s.board, s.player)), device);
+    let xs = encoded_boards_to_tensor(boards, device);
     let (data, row_len) = model.forward_flat(xs);
-    assert_eq!(data.len(), states.len() * row_len);
+    assert_eq!(data.len(), boards.len() * row_len);
     let batch_data = Arc::new(data);
-    (0..states.len())
+    (0..boards.len())
         .map(|i| EvalOutput::new(Arc::clone(&batch_data), i * row_len, row_len))
         .collect()
 }
 
-fn run_batched_games<const W: usize, const H: usize, T: Send>(
+fn run_batched_games<T: Send>(
     models: &[&PolicyValueNet],
     device: &Device,
     num_games: usize,
     inference_batch_size: NonZeroUsize,
     num_workers: NonZeroUsize,
-    run_game: impl Fn(usize, &BatchWorker<BoardState<W, H>, EvalOutput>) -> Result<T, Stopped> + Sync,
+    run_game: impl Fn(usize, &BatchWorker<EncodedBoard, EvalOutput>) -> Result<T, Stopped> + Sync,
 ) -> Vec<T> {
     assert!(!models.is_empty(), "models must not be empty");
     assert!(num_games > 0, "num_games must be positive");

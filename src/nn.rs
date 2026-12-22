@@ -259,6 +259,47 @@ fn encode_board_into<T: Board>(original_board: &T, player: Player, buf: &mut [f3
     });
 }
 
+pub(crate) struct EncodedBoard {
+    data: Box<[f32]>,
+    height: usize,
+    width: usize,
+}
+
+impl EncodedBoard {
+    pub(crate) fn encode<T: Board>(board: &T, player: Player) -> Self {
+        let height = board.height() as usize;
+        let width = board.width() as usize;
+        let mut data = vec![0.0; NUM_PLANES * height * width];
+        encode_board_into(board, player, &mut data);
+        Self {
+            data: data.into_boxed_slice(),
+            height,
+            width,
+        }
+    }
+}
+
+pub(crate) fn encoded_boards_to_tensor(boards: &[EncodedBoard], device: &Device) -> Tensor<4> {
+    let first = boards
+        .first()
+        .expect("encoded_boards_to_tensor requires at least one board");
+    let height = first.height;
+    let width = first.width;
+    let board_len = NUM_PLANES * height * width;
+
+    let mut data = Vec::with_capacity(boards.len() * board_len);
+    for board in boards {
+        assert_eq!((board.height, board.width), (height, width));
+        debug_assert_eq!(board.data.len(), board_len);
+        data.extend_from_slice(&board.data);
+    }
+
+    Tensor::from_data(
+        TensorData::new(data, [boards.len(), NUM_PLANES, height, width]),
+        device,
+    )
+}
+
 #[cfg(test)]
 fn board_to_tensor<T: Board>(original_board: &T, player: Player, device: &Device) -> Tensor<3> {
     let height = original_board.height() as usize;
@@ -627,6 +668,55 @@ mod tests {
         assert_eq!(
             board_tensor_val(&board_i(2), Player::White, Type::King, 3, 0),
             1.0
+        );
+    }
+
+    #[test]
+    fn test_encoded_boards_to_tensor_matches_boards_to_tensor() {
+        let dev = Device::flex();
+        let los_alamos = presets::los_alamos();
+        let custom = BoardSquare::<6, 6>::with_pieces(&[
+            (Coord::new(1, 2), Piece::new(Player::Black, Type::King)),
+            (Coord::new(4, 3), Piece::new(Player::White, Type::Knight)),
+        ]);
+        let empty = BoardSquare::<6, 6>::default();
+        let items = [
+            (&los_alamos, Player::White),
+            (&los_alamos, Player::Black),
+            (&custom, Player::Black),
+            (&empty, Player::White),
+        ];
+
+        for batch in [&items[..1], &items[..]] {
+            let expected = boards_to_tensor(batch.iter().copied(), &dev);
+            let encoded: Vec<EncodedBoard> = batch
+                .iter()
+                .map(|&(board, player)| EncodedBoard::encode(board, player))
+                .collect();
+            let actual = encoded_boards_to_tensor(&encoded, &dev);
+            assert_eq!(actual.dims(), expected.dims());
+            assert_eq!(
+                actual.into_data().try_to_vec::<f32>().unwrap(),
+                expected.into_data().try_to_vec::<f32>().unwrap()
+            );
+        }
+
+        // Verify non-square dimensions preserve [batch, planes, height, width] layout.
+        let rect = BoardSquare::<6, 7>::with_pieces(&[
+            (Coord::new(5, 6), Piece::new(Player::Black, Type::Rook)),
+            (Coord::new(0, 1), Piece::new(Player::White, Type::Queen)),
+        ]);
+        let rect_items = [(&rect, Player::White), (&rect, Player::Black)];
+        let expected_rect = boards_to_tensor(rect_items.iter().copied(), &dev);
+        let encoded_rect: Vec<EncodedBoard> = rect_items
+            .iter()
+            .map(|&(board, player)| EncodedBoard::encode(board, player))
+            .collect();
+        let actual_rect = encoded_boards_to_tensor(&encoded_rect, &dev);
+        assert_eq!(actual_rect.dims(), [2, NUM_PLANES, 7, 6]);
+        assert_eq!(
+            actual_rect.into_data().try_to_vec::<f32>().unwrap(),
+            expected_rect.into_data().try_to_vec::<f32>().unwrap()
         );
     }
 
