@@ -67,7 +67,7 @@ pub(super) fn eval_batch_on_device(
     max_batch_size: usize,
 ) -> Vec<EvalOutput> {
     let padded_len = bucketed_batch_size(boards.len(), max_batch_size);
-    let xs = encoded_boards_to_tensor(boards, padded_len, device);
+    let xs = encoded_boards_to_tensor(boards, padded_len, (device, model.dtype()));
     let (data, row_len) = model.forward_flat(xs);
     assert_eq!(data.len(), padded_len * row_len);
     let batch_data = Arc::new(data);
@@ -509,12 +509,15 @@ pub fn play_match(config: MatchConfig) {
         all_possible_moves_idx(starting_state.board.width(), starting_state.board.height());
     let num_moves = all_possible_moves_idx.len();
     let device = config.device.to_burn_device();
+    let inference_dtype = config.device.inference_dtype(&device);
 
     info!("loading model A from {:?}", config.model_a_path);
-    let model_a = load_model::<6, 6>(&config.model_a_path, num_moves, &device);
+    let model_a =
+        load_model::<6, 6>(&config.model_a_path, num_moves, &device).to_inference(inference_dtype);
     info!("model A config: {:?}", model_a.config());
     info!("loading model B from {:?}", config.model_b_path);
-    let model_b = load_model::<6, 6>(&config.model_b_path, num_moves, &device);
+    let model_b =
+        load_model::<6, 6>(&config.model_b_path, num_moves, &device).to_inference(inference_dtype);
     info!("model B config: {:?}", model_b.config());
 
     let search_config_a = SearchConfig {
@@ -1637,6 +1640,70 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_bf16_eval_batch_and_direct_search_parity() {
+        let device = Device::flex();
+        let moves_idx = all_possible_moves_idx(3, 3);
+        let fp32 = PolicyValueNet::new(3, 3, moves_idx.len(), tiny_nn_config(8, 1), &device);
+        let bf16 = fp32.to_inference(burn::tensor::FloatDType::BF16);
+
+        let state = opposing_kings_state::<3, 3>();
+        let empty = BoardSquare::<3, 3>::default();
+        let encoded = [
+            EncodedBoard::encode(&state.board, state.player),
+            EncodedBoard::encode(&empty, Player::Black),
+            EncodedBoard::encode(&state.board, Player::Black),
+        ];
+
+        let fp32_batch = eval_batch_on_device(&fp32, &device, &encoded, 4);
+        let bf16_batch = eval_batch_on_device(&bf16, &device, &encoded, 4);
+        assert_eq!(fp32_batch.len(), bf16_batch.len());
+        for (i, (want, got)) in fp32_batch.iter().zip(&bf16_batch).enumerate() {
+            assert!(
+                (want.value() - got.value()).abs() <= 5e-2,
+                "batch item {i} value mismatch: fp32={}, bf16={}",
+                want.value(),
+                got.value()
+            );
+            assert_eq!(want.policy_logits().len(), got.policy_logits().len());
+            for (j, (&w, &g)) in want
+                .policy_logits()
+                .iter()
+                .zip(got.policy_logits())
+                .enumerate()
+            {
+                assert!(
+                    (w - g).abs() <= 5e-2,
+                    "batch item {i} logit {j} mismatch: fp32={w}, bf16={g}"
+                );
+            }
+        }
+
+        let search_config = SearchConfig {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+        };
+        let (fp32_v, fp32_p) = MctsSearch::direct(search_config, &fp32, &device)
+            .value_and_policy(&state)
+            .unwrap();
+        let (bf16_v, bf16_p) = MctsSearch::direct(search_config, &bf16, &device)
+            .value_and_policy(&state)
+            .unwrap();
+        assert!(
+            (fp32_v - bf16_v).abs() <= 5e-2,
+            "direct search value mismatch: fp32={fp32_v}, bf16={bf16_v}"
+        );
+        assert_eq!(fp32_p.len(), bf16_p.len());
+        for (mv, want_p) in fp32_p {
+            let got_p = bf16_p[&mv];
+            assert!(
+                (want_p - got_p).abs() <= 5e-2,
+                "direct search policy mismatch for {mv:?}: fp32={want_p}, bf16={got_p}"
+            );
         }
     }
 }

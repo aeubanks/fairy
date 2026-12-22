@@ -296,7 +296,7 @@ impl<const W: usize, const H: usize> MctsSearch<'_, W, H> {
     ) -> Result<(f32, FxHashMap<Move, f32>), Stopped> {
         match self.evaluator {
             LeafEvaluator::Direct { model, device } => {
-                let xs = boards_to_tensor([(&state.board, state.player)], device);
+                let xs = boards_to_tensor([(&state.board, state.player)], (device, model.dtype()));
                 let (data, row_len) = model.forward_flat(xs);
                 assert_eq!(data.len(), row_len);
                 Ok((
@@ -509,7 +509,10 @@ impl<const W: usize, const H: usize> NnPlayer<W, H> {
         let all_possible_moves_idx = all_possible_moves_idx(W as i8, H as i8);
         let num_moves = all_possible_moves_idx.len();
         let device = compute_device.to_burn_device();
-        let model = Box::new(try_load_model::<W, H>(path, num_moves, &device)?);
+        let model = Box::new(
+            try_load_model::<W, H>(path, num_moves, &device)?
+                .to_inference(compute_device.inference_dtype(&device)),
+        );
         Ok(Self {
             all_possible_moves_idx,
             exploration_factor,
@@ -521,6 +524,11 @@ impl<const W: usize, const H: usize> NnPlayer<W, H> {
 
     pub fn config(&self) -> NNConfig {
         self.model.config()
+    }
+
+    #[cfg(test)]
+    pub(super) fn model_dtype(&self) -> burn::tensor::DType {
+        self.model.dtype()
     }
 
     pub fn select_move(&self, game: &mut GameState<W, H>) -> Option<NnMove> {

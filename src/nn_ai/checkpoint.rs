@@ -1,6 +1,6 @@
 use crate::nn::{NNConfig, NNConfigOverrides, PolicyValueNet};
 use burn::store::{BurnpackStore, ModuleSnapshot};
-use burn::tensor::Device;
+use burn::tensor::{DType, Device};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -25,6 +25,12 @@ fn read_model_config(resolved_path: &Path) -> Result<NNConfig, String> {
 }
 
 pub(super) fn save_model(model: &PolicyValueNet, p: impl AsRef<Path>) {
+    assert_eq!(
+        model.dtype(),
+        DType::F32,
+        "checkpoints must be saved in F32, got {:?}",
+        model.dtype()
+    );
     let mut store = BurnpackStore::from_file(p.as_ref()).overwrite(true);
     for (key, value) in model.config().to_metadata() {
         store = store.metadata(key, value);
@@ -360,6 +366,23 @@ mod tests {
         assert!(
             err.contains("body_num_res_blocks: CLI=0, checkpoint=3"),
             "unexpected conflict error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_save_model_rejects_bf16() {
+        let device = Device::flex();
+        let fp32 = PolicyValueNet::new(2, 2, 4, NNConfig::DEFAULT, &device);
+        let bf16 = fp32.to_inference(burn::tensor::FloatDType::BF16);
+        let guard = TempFileGuard::new_bpk("save_model_rejects_bf16");
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            save_model(&bf16, &guard);
+        }));
+        assert!(res.is_err(), "expected save_model to reject BF16 model");
+        assert!(
+            !guard.as_ref().exists(),
+            "BF16 save must fail before writing checkpoint file"
         );
     }
 }

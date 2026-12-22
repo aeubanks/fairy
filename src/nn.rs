@@ -1,11 +1,11 @@
 use crate::board::Board;
 use crate::piece::Type;
 use crate::player::Player;
-use burn::module::Module;
+use burn::module::{Module, ModuleMapper, Param};
 use burn::nn::conv::{Conv2d, Conv2dConfig};
 use burn::nn::{BatchNorm, BatchNormConfig, Linear, LinearConfig, PaddingConfig2d};
 use burn::tensor::activation;
-use burn::tensor::{Device, Tensor, TensorData};
+use burn::tensor::{DType, Device, FloatDType, Tensor, TensorCreationOptions, TensorData};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;
@@ -23,6 +23,14 @@ impl ComputeDevice {
         match self {
             Self::Cpu => Device::flex(),
             Self::Cuda(idx) => Device::cuda(idx),
+        }
+    }
+
+    pub(crate) fn inference_dtype(self, device: &Device) -> FloatDType {
+        match self {
+            Self::Cpu => FloatDType::F32,
+            Self::Cuda(_) if device.supports_dtype(FloatDType::BF16) => FloatDType::BF16,
+            Self::Cuda(_) => FloatDType::F32,
         }
     }
 }
@@ -282,7 +290,7 @@ impl EncodedBoard {
 pub(crate) fn encoded_boards_to_tensor(
     boards: &[EncodedBoard],
     padded_batch_size: usize,
-    device: &Device,
+    options: impl Into<TensorCreationOptions>,
 ) -> Tensor<4> {
     let first = boards
         .first()
@@ -306,7 +314,7 @@ pub(crate) fn encoded_boards_to_tensor(
 
     Tensor::from_data(
         TensorData::new(data, [padded_batch_size, NUM_PLANES, height, width]),
-        device,
+        options,
     )
 }
 
@@ -321,7 +329,7 @@ fn board_to_tensor<T: Board>(original_board: &T, player: Player, device: &Device
 
 pub(crate) fn boards_to_tensor<'a, T: Board + 'a>(
     boards: impl IntoIterator<Item = (&'a T, Player)>,
-    device: &Device,
+    options: impl Into<TensorCreationOptions>,
 ) -> Tensor<4> {
     let mut iter = boards.into_iter();
     let (lower, _) = iter.size_hint();
@@ -350,7 +358,7 @@ pub(crate) fn boards_to_tensor<'a, T: Board + 'a>(
 
     Tensor::from_data(
         TensorData::new(data, [count, NUM_PLANES, height, width]),
-        device,
+        options,
     )
 }
 
@@ -530,6 +538,14 @@ impl NNPolicyHead {
     }
 }
 
+struct CastFloat(FloatDType);
+
+impl ModuleMapper for CastFloat {
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+        param.map(|t| t.cast(self.0))
+    }
+}
+
 #[derive(Module, Debug)]
 pub(crate) struct PolicyValueNet {
     body: NNBody,
@@ -576,6 +592,19 @@ impl PolicyValueNet {
         }
     }
 
+    pub(crate) fn dtype(&self) -> DType {
+        self.body.input_block.conv.weight.dtype()
+    }
+
+    pub(crate) fn to_inference(&self, dtype: FloatDType) -> Self {
+        let valid = self.valid();
+        if DType::from(dtype) == valid.dtype() {
+            valid
+        } else {
+            valid.map(&mut CastFloat(dtype))
+        }
+    }
+
     pub(crate) fn forward(&self, xs: Tensor<4>) -> (Tensor<2>, Tensor<1>) {
         let bt = self.body.forward(xs);
         let ps = self.policy_head.forward(bt.clone());
@@ -584,6 +613,7 @@ impl PolicyValueNet {
     }
 
     pub(crate) fn forward_flat(&self, xs: Tensor<4>) -> (Vec<f32>, usize) {
+        assert_eq!(xs.dtype(), self.dtype());
         let batch_size = xs.dims()[0];
         let (ps, vs) = self.forward(xs);
         let [v_batch] = vs.dims();
@@ -592,7 +622,7 @@ impl PolicyValueNet {
         assert_eq!(p_batch, batch_size);
         let row_len = 1 + num_moves;
         let combined = Tensor::cat(vec![vs.reshape([batch_size, 1]), ps], 1);
-        let data = combined.into_data().try_to_vec::<f32>().unwrap();
+        let data = combined.try_into_vec_as::<f32>().unwrap();
         assert_eq!(data.len(), batch_size * row_len);
         (data, row_len)
     }
@@ -604,7 +634,7 @@ mod tests {
     use crate::board::presets;
     use crate::coord::Coord;
     use crate::piece::Piece;
-    use burn::module::Param;
+    use burn::module::ModuleVisitor;
 
     use super::*;
 
@@ -1077,6 +1107,99 @@ mod tests {
             assert!(
                 invalid.parse::<ComputeDevice>().is_err(),
                 "expected error for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_to_inference_bf16_conversion_isolation_and_forward_flat() {
+        struct CollectDTypes(Vec<DType>);
+        impl ModuleVisitor for CollectDTypes {
+            fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                self.0.push(param.dtype());
+            }
+        }
+
+        let dev = Device::flex();
+        assert_eq!(ComputeDevice::Cpu.inference_dtype(&dev), FloatDType::F32);
+
+        let cfg = NNConfig {
+            body_num_filters: nz(8),
+            body_num_res_blocks: 1,
+            value_head_num_filters: nz(2),
+            value_head_hidden_layer_size: nz(8),
+            policy_head_num_filters: nz(4),
+        };
+        let num_moves = 13;
+        let fp32 = PolicyValueNet::new(6, 6, num_moves, cfg, &dev);
+        // Clone shares RunningState Arc<Mutex<_>> with `fp32`; casting must isolate via `valid()`.
+        let fp32_clone = fp32.clone();
+
+        let same_dtype = fp32.to_inference(FloatDType::F32);
+        assert_eq!(same_dtype.dtype(), DType::F32);
+
+        let bf16 = fp32.to_inference(FloatDType::BF16);
+        assert_eq!(bf16.dtype(), DType::BF16);
+        assert_eq!(
+            bf16.body
+                .input_block
+                .batch_norm
+                .running_mean
+                .value()
+                .dtype(),
+            DType::BF16
+        );
+        assert_eq!(
+            bf16.body.input_block.batch_norm.running_var.value().dtype(),
+            DType::BF16
+        );
+
+        let collect_dtypes = |net: &PolicyValueNet| {
+            let mut visitor = CollectDTypes(Vec::new());
+            net.visit(&mut visitor);
+            assert!(!visitor.0.is_empty());
+            visitor.0
+        };
+        assert!(collect_dtypes(&bf16).iter().all(|&d| d == DType::BF16));
+        assert!(collect_dtypes(&fp32).iter().all(|&d| d == DType::F32));
+        assert!(collect_dtypes(&fp32_clone).iter().all(|&d| d == DType::F32));
+
+        let los_alamos = presets::los_alamos();
+        let empty = BoardSquare::<6, 6>::default();
+        let items = [(&los_alamos, Player::White), (&empty, Player::Black)];
+        let encoded: Vec<EncodedBoard> = items
+            .iter()
+            .map(|&(board, player)| EncodedBoard::encode(board, player))
+            .collect();
+
+        let xs_fp32 = boards_to_tensor(items, &dev);
+        let xs_bf16 = boards_to_tensor(items, (&dev, bf16.dtype()));
+        let xs_encoded_bf16 = encoded_boards_to_tensor(&encoded, 4, (&dev, bf16.dtype()));
+        assert_eq!(xs_bf16.dtype(), DType::BF16);
+        assert_eq!(xs_encoded_bf16.dtype(), DType::BF16);
+
+        let (fp32_flat, fp32_row_len) = fp32.forward_flat(xs_fp32);
+        let (bf16_flat, bf16_row_len) = bf16.forward_flat(xs_bf16);
+        let (bf16_enc_flat, bf16_enc_row_len) = bf16.forward_flat(xs_encoded_bf16);
+        assert_eq!(fp32_row_len, 1 + num_moves);
+        assert_eq!(bf16_row_len, fp32_row_len);
+        assert_eq!(bf16_enc_row_len, fp32_row_len);
+        assert_eq!(bf16_enc_flat.len(), 4 * fp32_row_len);
+
+        for (i, (&want, &got)) in fp32_flat.iter().zip(&bf16_flat).enumerate() {
+            assert!(
+                want.is_finite() && got.is_finite() && (want - got).abs() <= 5e-2,
+                "bf16 boards_to_tensor mismatch at {i}: fp32={want}, bf16={got}"
+            );
+        }
+        for (i, (&want, &got)) in fp32_flat
+            .iter()
+            .zip(&bf16_enc_flat[..fp32_flat.len()])
+            .enumerate()
+        {
+            assert!(
+                want.is_finite() && got.is_finite() && (want - got).abs() <= 5e-2,
+                "bf16 encoded_boards_to_tensor mismatch at {i}: fp32={want}, bf16={got}"
             );
         }
     }

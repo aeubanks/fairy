@@ -290,7 +290,8 @@ impl PendingEpochGames {
 }
 
 struct EpochModel<'a, const W: usize, const H: usize> {
-    model: &'a PolicyValueNet,
+    save_model: &'a PolicyValueNet,
+    eval_model: &'a PolicyValueNet,
     search_config: SearchConfig<'a>,
     device: &'a Device,
     eval_exec: EvalExecution,
@@ -298,13 +299,13 @@ struct EpochModel<'a, const W: usize, const H: usize> {
 
 impl<const W: usize, const H: usize> EpochModel<'_, W, H> {
     fn save_vars(&self, path: impl AsRef<Path>) {
-        save_model(self.model, path);
+        save_model(self.save_model, path);
     }
 
     fn eval_vs_random(&self, starting_state: &BoardState<W, H>, num_games: usize) -> EvalStats {
         eval_vs_random(
             self.search_config,
-            self.model,
+            self.eval_model,
             self.device,
             self.eval_exec,
             starting_state,
@@ -729,7 +730,8 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                 let stats =
                     TrainingStats::from_epoch(pending, training_steps_per_epoch, step_stats);
                 let epoch_model = EpochModel {
-                    model: &valid_model,
+                    save_model: &valid_model,
+                    eval_model: &valid_model,
                     search_config,
                     device: &device,
                     eval_exec,
@@ -808,6 +810,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         });
         let stop = AtomicBool::new(false);
         let train_device = device.clone().autodiff();
+        let inference_dtype = compute_device.inference_dtype(&device);
 
         let model = std::thread::scope(|s| {
             // Owned inside the scope before spawning workers so any panic (including thread spawn,
@@ -855,13 +858,13 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                 .collect();
 
             let mut rng = thread_rng();
-            let mut valid_model = Some(model.valid());
+            let mut infer_model = Some(model.to_inference(inference_dtype));
 
             for epoch in 0..epochs {
                 {
-                    let eval_model = valid_model
+                    let eval_model = infer_model
                         .as_ref()
-                        .expect("valid_model must be populated at epoch start");
+                        .expect("infer_model must be populated at epoch start");
                     server.serve_until(
                         || {
                             let state = replay
@@ -880,7 +883,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                     );
                 }
                 // Drop the inference copy before training to avoid retaining duplicate GPU weights.
-                valid_model = None;
+                infer_model = None;
 
                 if server.worker_panicked() {
                     break;
@@ -931,11 +934,13 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                 );
                 model = updated_model;
 
-                let refreshed = model.valid();
+                let save_valid = model.valid();
+                let refreshed_infer = model.to_inference(inference_dtype);
                 let stats =
                     TrainingStats::from_epoch(pending, training_steps_per_epoch, step_stats);
                 let epoch_model = EpochModel {
-                    model: &refreshed,
+                    save_model: &save_valid,
+                    eval_model: &refreshed_infer,
                     search_config,
                     device: &device,
                     eval_exec,
@@ -943,7 +948,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                 on_epoch(epoch, &stats, &epoch_model);
 
                 if epoch + 1 < epochs {
-                    valid_model = Some(refreshed);
+                    infer_model = Some(refreshed_infer);
                 }
             }
 
@@ -1136,8 +1141,10 @@ pub fn train_ai(config: TrainAiConfig) {
 
     println!("---------------------------");
     println!("playing game...");
-    let valid_model = mcts.model.valid();
-    let search = mcts.search_with(&valid_model);
+    let infer_model = mcts
+        .model
+        .to_inference(mcts.compute_device.inference_dtype(&mcts.device));
+    let search = mcts.search_with(&infer_model);
     let mut visited = FxHashSet::default();
     let mut node = search
         .create_node(&state, &visited)
@@ -1913,6 +1920,15 @@ mod tests {
     fn test_cuda_end_to_end_smoke() {
         let cpu_dev = ComputeDevice::Cpu.to_burn_device();
         let cuda_dev = ComputeDevice::Cuda(0).to_burn_device();
+        let expected_dtype = if cuda_dev.supports_dtype(burn::tensor::FloatDType::BF16) {
+            burn::tensor::FloatDType::BF16
+        } else {
+            burn::tensor::FloatDType::F32
+        };
+        assert_eq!(
+            ComputeDevice::Cuda(0).inference_dtype(&cuda_dev),
+            expected_dtype
+        );
         let state = opposing_kings_state::<1, 3>();
         let empty_board = BoardSquare::<1, 3>::default();
         let cfg = tiny_nn_config(8, 1);
@@ -1960,9 +1976,33 @@ mod tests {
         assert_outputs_close(&cpu_ps, &cuda_ps, 1e-4, "CPU->CUDA policy");
         assert_outputs_close(&cpu_vs, &cuda_vs, 1e-4, "CPU->CUDA value");
 
+        let cuda_infer_model = cuda_model.to_inference(expected_dtype);
+        assert_eq!(
+            cuda_infer_model.dtype(),
+            burn::tensor::DType::from(expected_dtype)
+        );
+        let (cpu_flat, cpu_row_len) = cpu_model.forward_flat(xs_cpu.clone());
+        let xs_cuda_infer = boards_to_tensor(inputs, (&cuda_dev, cuda_infer_model.dtype()));
+        let (cuda_infer_flat, cuda_infer_row_len) = cuda_infer_model.forward_flat(xs_cuda_infer);
+        assert_eq!(cuda_infer_row_len, cpu_row_len);
+        let infer_tol = match expected_dtype {
+            burn::tensor::FloatDType::BF16 => 5e-2,
+            _ => 1e-4,
+        };
+        assert_outputs_close(
+            &cpu_flat,
+            &cuda_infer_flat,
+            infer_tol,
+            "CUDA inference forward_flat",
+        );
+
         let cuda_player =
             NnPlayer::<1, 3>::load(&cpu_ckpt, nz(2), 1.0, ComputeDevice::Cuda(0)).unwrap();
         assert_eq!(cuda_player.config(), cfg);
+        assert_eq!(
+            cuda_player.model_dtype(),
+            burn::tensor::DType::from(expected_dtype)
+        );
         let mut game = GameState::new(state.board.clone(), state.player);
         let nn_move = cuda_player.select_move(&mut game).unwrap();
         assert_eq!(nn_move.total_visits, 2);
@@ -2041,8 +2081,12 @@ mod tests {
             "CUDA->CPU checkpoint value mismatch: cuda={after_v}, cpu={cpu_v}"
         );
 
-        // 4. ComputeDevice::Cuda(0) eval_match.
-        let trained_cuda_model = trained.model.valid();
+        // 4. ComputeDevice::Cuda(0) eval_match (inference-cast models).
+        let trained_cuda_model = trained.model.to_inference(expected_dtype);
+        assert_eq!(
+            trained_cuda_model.dtype(),
+            burn::tensor::DType::from(expected_dtype)
+        );
         let match_search_config = SearchConfig {
             all_possible_moves_idx: &moves_idx,
             exploration_factor: 1.0,
@@ -2050,7 +2094,7 @@ mod tests {
         };
         let match_stats = eval_match(
             match_search_config,
-            &cuda_model,
+            &cuda_infer_model,
             match_search_config,
             &trained_cuda_model,
             &cuda_dev,
