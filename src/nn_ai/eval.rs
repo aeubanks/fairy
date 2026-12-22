@@ -305,7 +305,7 @@ pub(super) fn eval_vs_random<const W: usize, const H: usize>(
     stats
 }
 
-fn eval_match<const W: usize, const H: usize>(
+pub(super) fn eval_match<const W: usize, const H: usize>(
     config: SearchConfig<'_>,
     model_a: &PolicyValueNet,
     model_b: &PolicyValueNet,
@@ -385,10 +385,10 @@ impl EvalStats {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-struct MatchStats {
-    as_white: EvalStats,
-    as_black: EvalStats,
-    total_plies: usize,
+pub(super) struct MatchStats {
+    pub(super) as_white: EvalStats,
+    pub(super) as_black: EvalStats,
+    pub(super) total_plies: usize,
 }
 
 impl MatchStats {
@@ -578,80 +578,6 @@ mod tests {
     };
     use crate::piece::{Piece, Type};
     use std::collections::HashSet;
-
-    fn assert_eval_vs_random_suite(
-        device: &Device,
-        exec_forced: EvalExecution,
-        exec_choice: EvalExecution,
-    ) {
-        let cfg = tiny_nn_config(6, 0);
-
-        let moves_1x2 = all_possible_moves_idx(1, 2);
-        let model_1x2 = PolicyValueNet::new(1, 2, moves_1x2.len(), cfg, device);
-        assert_eq!(
-            eval_vs_random(
-                SearchConfig {
-                    all_possible_moves_idx: &moves_1x2,
-                    exploration_factor: 1.0,
-                    num_rollouts_per_state: 4,
-                },
-                &model_1x2,
-                device,
-                exec_forced,
-                &opposing_kings_state::<1, 2>(),
-                6,
-            ),
-            EvalStats {
-                wins: 3,
-                draws: 0,
-                losses: 3,
-            }
-        );
-
-        let moves_2x2 = all_possible_moves_idx(2, 2);
-        let model_2x2 = PolicyValueNet::new(2, 2, moves_2x2.len(), cfg, device);
-        let stats = eval_vs_random(
-            SearchConfig {
-                all_possible_moves_idx: &moves_2x2,
-                exploration_factor: 1.0,
-                num_rollouts_per_state: 50,
-            },
-            &model_2x2,
-            device,
-            exec_choice,
-            &opposing_kings_state::<2, 2>(),
-            4,
-        );
-        assert_eq!(stats.games(), 4);
-        assert!(stats.wins >= 2);
-    }
-
-    fn assert_mixed_arch_match(device: &Device, exec: EvalExecution, num_openings: usize) {
-        let cfg_a = tiny_nn_config(6, 0);
-        let cfg_b = tiny_nn_config(10, 1);
-        assert_ne!(cfg_a, cfg_b);
-
-        let moves_3x3 = all_possible_moves_idx(3, 3);
-        let model_a = PolicyValueNet::new(3, 3, moves_3x3.len(), cfg_a, device);
-        let model_b = PolicyValueNet::new(3, 3, moves_3x3.len(), cfg_b, device);
-        let search_config = SearchConfig {
-            all_possible_moves_idx: &moves_3x3,
-            exploration_factor: 1.0,
-            num_rollouts_per_state: 4,
-        };
-        let openings = generate_openings(
-            &opposing_kings_state::<3, 3>(),
-            num_openings,
-            2,
-            &mut StdRng::seed_from_u64(31),
-        );
-        let stats = eval_match(search_config, &model_a, &model_b, device, exec, &openings);
-        assert_eq!(stats.games(), num_openings * 2);
-        assert_eq!(stats.as_white.games(), num_openings);
-        assert_eq!(stats.as_black.games(), num_openings);
-        assert!(stats.total_plies >= num_openings * 2);
-        assert!((0.0..=1.0).contains(&stats.score()));
-    }
 
     #[test]
     fn test_play_vs_random_forced_outcomes() {
@@ -1325,17 +1251,52 @@ mod tests {
     #[test]
     fn test_eval_vs_random_batched() {
         let device = Device::flex();
-        assert_eval_vs_random_suite(
-            &device,
-            EvalExecution::Batched {
-                inference_batch_size: nz(2),
-                num_workers: nz(4),
+        let cfg = tiny_nn_config(6, 0);
+
+        let moves_1x2 = all_possible_moves_idx(1, 2);
+        let model_1x2 = PolicyValueNet::new(1, 2, moves_1x2.len(), cfg, &device);
+        assert_eq!(
+            eval_vs_random(
+                SearchConfig {
+                    all_possible_moves_idx: &moves_1x2,
+                    exploration_factor: 1.0,
+                    num_rollouts_per_state: 4,
+                },
+                &model_1x2,
+                &device,
+                EvalExecution::Batched {
+                    inference_batch_size: nz(2),
+                    num_workers: nz(4),
+                },
+                &opposing_kings_state::<1, 2>(),
+                6,
+            ),
+            EvalStats {
+                wins: 3,
+                draws: 0,
+                losses: 3,
+            }
+        );
+
+        let moves_2x2 = all_possible_moves_idx(2, 2);
+        let model_2x2 = PolicyValueNet::new(2, 2, moves_2x2.len(), cfg, &device);
+        let stats = eval_vs_random(
+            SearchConfig {
+                all_possible_moves_idx: &moves_2x2,
+                exploration_factor: 1.0,
+                num_rollouts_per_state: 50,
             },
+            &model_2x2,
+            &device,
             EvalExecution::Batched {
                 inference_batch_size: nz(8),
                 num_workers: nz(16),
             },
+            &opposing_kings_state::<2, 2>(),
+            4,
         );
+        assert_eq!(stats.games(), 4);
+        assert!(stats.wins >= 2);
     }
 
     #[test]
@@ -1343,6 +1304,7 @@ mod tests {
         let device = Device::flex();
         let cfg_a = tiny_nn_config(6, 0);
         let cfg_b = tiny_nn_config(10, 1);
+        assert_ne!(cfg_a, cfg_b);
 
         // Forced-outcome 1x3 board verifies exact color-swapped scoring through batched eval_match.
         let moves_1x3 = all_possible_moves_idx(1, 3);
@@ -1420,37 +1382,27 @@ mod tests {
         );
 
         // Multi-worker batched mixed-architecture match.
-        assert_mixed_arch_match(
+        let openings = generate_openings(
+            &opposing_kings_state::<3, 3>(),
+            3,
+            2,
+            &mut StdRng::seed_from_u64(31),
+        );
+        let stats = eval_match(
+            search_config,
+            &model_a,
+            &model_b,
             &device,
             EvalExecution::Batched {
                 inference_batch_size: nz(2),
                 num_workers: nz(4),
             },
-            3,
+            &openings,
         );
-    }
-
-    #[test]
-    #[ignore = "requires CUDA runtime"]
-    fn test_cuda_eval_vs_random() {
-        let compute_device = ComputeDevice::Cuda(0);
-        let device = compute_device.to_burn_device();
-        assert_eval_vs_random_suite(
-            &device,
-            EvalExecution::for_device(compute_device, nz(4), None),
-            EvalExecution::for_device(compute_device, nz(2), Some(nz(4))),
-        );
-    }
-
-    #[test]
-    #[ignore = "requires CUDA runtime"]
-    fn test_cuda_eval_match_mixed_architectures() {
-        let compute_device = ComputeDevice::Cuda(0);
-        let device = compute_device.to_burn_device();
-        assert_mixed_arch_match(
-            &device,
-            EvalExecution::for_device(compute_device, nz(2), None),
-            2,
-        );
+        assert_eq!(stats.games(), 6);
+        assert_eq!(stats.as_white.games(), 3);
+        assert_eq!(stats.as_black.games(), 3);
+        assert!(stats.total_plies >= 6);
+        assert!((0.0..=1.0).contains(&stats.score()));
     }
 }

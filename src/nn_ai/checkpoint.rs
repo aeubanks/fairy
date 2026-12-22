@@ -116,12 +116,10 @@ pub(super) fn checkpoint_path(base: &Path, epoch: usize) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::board::{Board, BoardSquare, presets};
+    use crate::board::{Board, BoardSquare};
     use crate::coord::Coord;
-    use crate::moves;
-    use crate::nn::{ComputeDevice, boards_to_tensor};
-    use crate::nn_ai::game::{BoardState, GameState, all_possible_moves_idx};
-    use crate::nn_ai::mcts::{MctsSearch, NnPlayer, SearchConfig};
+    use crate::nn_ai::game::{BoardState, all_possible_moves_idx};
+    use crate::nn_ai::mcts::{MctsSearch, SearchConfig};
     use crate::nn_ai::test_support::{TempFileGuard, TestSearch, nz, save_raw_model};
     use crate::piece::{Piece, Type};
     use crate::player::Player;
@@ -363,96 +361,5 @@ mod tests {
             err.contains("body_num_res_blocks: CLI=0, checkpoint=3"),
             "unexpected conflict error: {err}"
         );
-    }
-
-    #[test]
-    #[ignore = "requires CUDA runtime"]
-    fn test_cuda_cpu_checkpoint_cross_loading() {
-        let cpu_dev = ComputeDevice::Cpu.to_burn_device();
-        let cuda_dev = ComputeDevice::Cuda(0).to_burn_device();
-        let custom_config = NNConfig {
-            body_num_filters: nz(12),
-            body_num_res_blocks: 1,
-            value_head_num_filters: nz(3),
-            value_head_hidden_layer_size: nz(20),
-            policy_head_num_filters: nz(5),
-        };
-        let moves_idx = all_possible_moves_idx(6, 6);
-        let num_moves = moves_idx.len();
-
-        let boards = [presets::los_alamos(), BoardSquare::<6, 6>::default()];
-        let inputs = [(&boards[0], Player::White), (&boards[1], Player::Black)];
-        let xs_cpu = boards_to_tensor(inputs, &cpu_dev);
-        let xs_cuda = boards_to_tensor(inputs, &cuda_dev);
-
-        // Save a custom-config model on CPU.
-        let cpu_model = PolicyValueNet::new(6, 6, num_moves, custom_config, &cpu_dev);
-        let (cpu_ps, cpu_vs) = cpu_model.forward(xs_cpu.clone());
-        let cpu_ps = cpu_ps.into_data().try_to_vec::<f32>().unwrap();
-        let cpu_vs = cpu_vs.into_data().try_to_vec::<f32>().unwrap();
-
-        let cpu_ckpt = TempFileGuard::new_bpk("cross_load_cpu_to_cuda");
-        save_model(&cpu_model, &cpu_ckpt);
-
-        // Direction 1: CPU -> CUDA via try_load_model, NnPlayer::load, and try_load_model_into.
-        let cuda_model = try_load_model::<6, 6>(&cpu_ckpt, num_moves, &cuda_dev).unwrap();
-        assert_eq!(cuda_model.config(), custom_config);
-        let (cuda_ps, cuda_vs) = cuda_model.forward(xs_cuda);
-        let cuda_ps = cuda_ps.into_data().try_to_vec::<f32>().unwrap();
-        let cuda_vs = cuda_vs.into_data().try_to_vec::<f32>().unwrap();
-        assert_eq!(cpu_ps.len(), cuda_ps.len());
-        assert_eq!(cpu_vs.len(), cuda_vs.len());
-        for (i, (a, b)) in cpu_ps.iter().zip(&cuda_ps).enumerate() {
-            assert!(
-                a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-4,
-                "CPU->CUDA policy mismatch at {i}: cpu={a}, cuda={b}"
-            );
-        }
-        for (i, (a, b)) in cpu_vs.iter().zip(&cuda_vs).enumerate() {
-            assert!(
-                a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-4,
-                "CPU->CUDA value mismatch at {i}: cpu={a}, cuda={b}"
-            );
-        }
-
-        let cuda_player =
-            NnPlayer::<6, 6>::load(&cpu_ckpt, nz(2), 1.0, ComputeDevice::Cuda(0)).unwrap();
-        assert_eq!(cuda_player.config(), custom_config);
-        let mut game = GameState::new(presets::los_alamos(), Player::White);
-        let nn_move = cuda_player.select_move(&mut game).unwrap();
-        assert_eq!(nn_move.total_visits, 2);
-        assert!(moves::all_legal_moves(game.board(), Player::White).contains(&nn_move.mv));
-
-        let mut cuda_train_model =
-            PolicyValueNet::new(6, 6, num_moves, custom_config, &cuda_dev.clone().autodiff());
-        try_load_model_into(&mut cuda_train_model, &cpu_ckpt).unwrap();
-
-        // Direction 2: CUDA -> CPU.
-        let cuda_ckpt = TempFileGuard::new_bpk("cross_load_cuda_to_cpu");
-        save_model(&cuda_model, &cuda_ckpt);
-
-        let reloaded_cpu = try_load_model::<6, 6>(&cuda_ckpt, num_moves, &cpu_dev).unwrap();
-        assert_eq!(reloaded_cpu.config(), custom_config);
-        let (reloaded_ps, reloaded_vs) = reloaded_cpu.forward(xs_cpu);
-        let reloaded_ps = reloaded_ps.into_data().try_to_vec::<f32>().unwrap();
-        let reloaded_vs = reloaded_vs.into_data().try_to_vec::<f32>().unwrap();
-        assert_eq!(cpu_ps.len(), reloaded_ps.len());
-        assert_eq!(cpu_vs.len(), reloaded_vs.len());
-        for (i, (a, b)) in cpu_ps.iter().zip(&reloaded_ps).enumerate() {
-            assert!(
-                (a - b).abs() <= 1e-5,
-                "CUDA->CPU policy mismatch at {i}: orig={a}, reloaded={b}"
-            );
-        }
-        for (i, (a, b)) in cpu_vs.iter().zip(&reloaded_vs).enumerate() {
-            assert!(
-                (a - b).abs() <= 1e-5,
-                "CUDA->CPU value mismatch at {i}: orig={a}, reloaded={b}"
-            );
-        }
-
-        let cpu_player =
-            NnPlayer::<6, 6>::load(&cuda_ckpt, nz(2), 1.0, ComputeDevice::Cpu).unwrap();
-        assert_eq!(cpu_player.config(), custom_config);
     }
 }

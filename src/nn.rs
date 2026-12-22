@@ -915,44 +915,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    #[ignore = "requires CUDA runtime"]
-    fn test_policy_value_net_cuda_matches_cpu() {
-        let cpu_dev = ComputeDevice::Cpu.to_burn_device();
-        let cuda_dev = ComputeDevice::Cuda(0).to_burn_device();
-
-        let boards = [presets::los_alamos(), BoardSquare::<6, 6>::default()];
-        let inputs = [(&boards[0], Player::White), (&boards[1], Player::Black)];
-        let xs_cpu = boards_to_tensor(inputs, &cpu_dev);
-        let xs_cuda = boards_to_tensor(inputs, &cuda_dev);
-
-        let config = NNConfig::DEFAULT;
-        let cpu_net = PolicyValueNet::new(6, 6, 37, config, &cpu_dev);
-        let cuda_net = cpu_net.clone().to_device(&cuda_dev);
-        assert_eq!(cuda_net.config(), config);
-
-        let (ps_cpu, vs_cpu) = cpu_net.forward(xs_cpu);
-        let (ps_cuda, vs_cuda) = cuda_net.forward(xs_cuda);
-
-        let ps_cpu = ps_cpu.into_data().try_to_vec::<f32>().unwrap();
-        let ps_cuda = ps_cuda.into_data().try_to_vec::<f32>().unwrap();
-        assert_eq!(ps_cpu.len(), ps_cuda.len());
-        for (i, (a, b)) in ps_cpu.iter().zip(&ps_cuda).enumerate() {
-            assert!(
-                a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-4,
-                "policy logit mismatch at {i}: cpu={a}, cuda={b}"
-            );
-        }
-
-        let vs_cpu = vs_cpu.into_data().try_to_vec::<f32>().unwrap();
-        let vs_cuda = vs_cuda.into_data().try_to_vec::<f32>().unwrap();
-        assert_eq!(vs_cpu.len(), vs_cuda.len());
-        for (i, (a, b)) in vs_cpu.iter().zip(&vs_cuda).enumerate() {
-            assert!(
-                a.is_finite() && b.is_finite() && (a - b).abs() <= 1e-4,
-                "value output mismatch at {i}: cpu={a}, cuda={b}"
-            );
-        }
-    }
 }

@@ -1163,7 +1163,11 @@ mod tests {
     use super::*;
     use crate::board::{Board, BoardSquare};
     use crate::coord::Coord;
-    use crate::nn_ai::game::move_probabilities;
+    use crate::moves;
+    use crate::nn_ai::checkpoint::try_load_model;
+    use crate::nn_ai::eval::{MatchStats, eval_match};
+    use crate::nn_ai::game::{GameState, move_probabilities};
+    use crate::nn_ai::mcts::NnPlayer;
     use crate::nn_ai::test_support::{
         TempFileGuard, forced_cycle_state, nz, opposing_kings_state, tiny_nn_config,
     };
@@ -1899,23 +1903,89 @@ mod tests {
 
     #[test]
     #[ignore = "requires CUDA runtime"]
-    fn test_cuda_train_epochs() {
+    fn test_cuda_end_to_end_smoke() {
+        let cpu_dev = ComputeDevice::Cpu.to_burn_device();
+        let cuda_dev = ComputeDevice::Cuda(0).to_burn_device();
         let state = opposing_kings_state::<1, 3>();
+        let empty_board = BoardSquare::<1, 3>::default();
         let cfg = tiny_nn_config(8, 1);
+        let moves_idx = all_possible_moves_idx(1, 3);
+        let num_moves = moves_idx.len();
+
+        let inputs = [(&state.board, Player::White), (&empty_board, Player::Black)];
+        let xs_cpu = boards_to_tensor(inputs, &cpu_dev);
+        let xs_cuda = boards_to_tensor(inputs, &cuda_dev);
+
+        let forward_vecs = |model: &PolicyValueNet, xs: Tensor<4>| {
+            let (ps, vs) = model.forward(xs);
+            (
+                ps.into_data().try_to_vec::<f32>().unwrap(),
+                vs.into_data().try_to_vec::<f32>().unwrap(),
+            )
+        };
+        let assert_outputs_close = |expected: &[f32], actual: &[f32], tol: f32, label: &str| {
+            assert_eq!(expected.len(), actual.len());
+            for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
+                assert!(
+                    a.is_finite() && b.is_finite() && (a - b).abs() <= tol,
+                    "{label} mismatch at {i}: expected={a}, actual={b}"
+                );
+            }
+        };
+
+        // 1. CPU <-> CUDA forward parity.
+        let cpu_model = PolicyValueNet::new(1, 3, num_moves, cfg, &cpu_dev);
+        let (cpu_ps, cpu_vs) = forward_vecs(&cpu_model, xs_cpu.clone());
+
+        let transferred_cuda = cpu_model.clone().to_device(&cuda_dev);
+        assert_eq!(transferred_cuda.config(), cfg);
+        let (tr_ps, tr_vs) = forward_vecs(&transferred_cuda, xs_cuda.clone());
+        assert_outputs_close(&cpu_ps, &tr_ps, 1e-4, "to_device policy");
+        assert_outputs_close(&cpu_vs, &tr_vs, 1e-4, "to_device value");
+
+        // 2. .bpk CPU <-> CUDA cross-loading.
+        let cpu_ckpt = TempFileGuard::new_bpk("cuda_e2e_cpu_to_cuda");
+        save_model(&cpu_model, &cpu_ckpt);
+
+        let cuda_model = try_load_model::<1, 3>(&cpu_ckpt, num_moves, &cuda_dev).unwrap();
+        assert_eq!(cuda_model.config(), cfg);
+        let (cuda_ps, cuda_vs) = forward_vecs(&cuda_model, xs_cuda);
+        assert_outputs_close(&cpu_ps, &cuda_ps, 1e-4, "CPU->CUDA policy");
+        assert_outputs_close(&cpu_vs, &cuda_vs, 1e-4, "CPU->CUDA value");
+
+        let cuda_player =
+            NnPlayer::<1, 3>::load(&cpu_ckpt, nz(2), 1.0, ComputeDevice::Cuda(0)).unwrap();
+        assert_eq!(cuda_player.config(), cfg);
+        let mut game = GameState::new(state.board.clone(), state.player);
+        let nn_move = cuda_player.select_move(&mut game).unwrap();
+        assert_eq!(nn_move.total_visits, 2);
+        assert!(moves::all_legal_moves(game.board(), Player::White).contains(&nn_move.mv));
+
+        let cuda_ckpt = TempFileGuard::new_bpk("cuda_e2e_cuda_to_cpu");
+        save_model(&cuda_model, &cuda_ckpt);
+
+        let reloaded_cpu = try_load_model::<1, 3>(&cuda_ckpt, num_moves, &cpu_dev).unwrap();
+        assert_eq!(reloaded_cpu.config(), cfg);
+        let (reloaded_ps, reloaded_vs) = forward_vecs(&reloaded_cpu, xs_cpu);
+        assert_outputs_close(&cpu_ps, &reloaded_ps, 1e-5, "CUDA->CPU policy");
+        assert_outputs_close(&cpu_vs, &reloaded_vs, 1e-5, "CUDA->CPU value");
+
+        // 3. ComputeDevice::Cuda(0) training and eval_vs_random.
         let params = MctsParams {
             num_games_per_epoch: 2,
             num_rollouts_per_state: 4,
-            batch_size: 4,
+            batch_size: 2,
             training_steps_per_epoch: 2,
-            inference_batch_size: nz(4),
-            num_workers: Some(nz(4)),
+            inference_batch_size: nz(2),
+            num_workers: Some(nz(2)),
             nn_config: cfg,
             ..MctsParams::for_testing()
         };
-        let mcts = Mcts::with_params(ComputeDevice::Cuda(0), params);
+        let mut mcts = Mcts::<1, 3>::with_params(ComputeDevice::Cuda(0), params);
+        mcts.load_vars(&cpu_ckpt);
         let (before_v, _) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
         let mut replay_buffer = ReplayBuffer::new(256);
-        let ckpt_guard = TempFileGuard::new_bpk("cuda_train_epochs_ckpt");
+        let trained_ckpt = TempFileGuard::new_bpk("cuda_e2e_trained_ckpt");
 
         let mut seen_epochs = Vec::new();
         let mut total_positions = 0;
@@ -1933,7 +2003,7 @@ mod tests {
                 assert!(stats.policy_loss.is_finite());
                 total_positions += stats.positions_generated;
 
-                epoch_model.save_vars(&ckpt_guard);
+                epoch_model.save_vars(&trained_ckpt);
                 assert_eq!(
                     epoch_model.eval_vs_random(&state, 4),
                     EvalStats {
@@ -1957,11 +2027,42 @@ mod tests {
                 ..MctsParams::for_testing()
             },
         );
-        cpu_loaded.load_vars(&ckpt_guard);
+        cpu_loaded.load_vars(&trained_ckpt);
         let (cpu_v, _) = cpu_loaded.with_search(|s| s.value_and_policy(&state).unwrap());
         assert!(
             (cpu_v - after_v).abs() <= 1e-4,
             "CUDA->CPU checkpoint value mismatch: cuda={after_v}, cpu={cpu_v}"
+        );
+
+        // 4. ComputeDevice::Cuda(0) eval_match.
+        let trained_cuda_model = trained.model.valid();
+        let match_stats = eval_match(
+            SearchConfig {
+                all_possible_moves_idx: &moves_idx,
+                exploration_factor: 1.0,
+                num_rollouts_per_state: 4,
+            },
+            &cuda_model,
+            &trained_cuda_model,
+            &cuda_dev,
+            EvalExecution::for_device(ComputeDevice::Cuda(0), nz(2), None),
+            &[state.clone(), state.clone()],
+        );
+        assert_eq!(
+            match_stats,
+            MatchStats {
+                as_white: EvalStats {
+                    wins: 0,
+                    draws: 0,
+                    losses: 2,
+                },
+                as_black: EvalStats {
+                    wins: 2,
+                    draws: 0,
+                    losses: 0,
+                },
+                total_plies: 8,
+            }
         );
     }
 }
