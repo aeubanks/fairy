@@ -49,14 +49,27 @@ impl EvalExecution {
     }
 }
 
+fn bucketed_batch_size(actual_len: usize, max_batch_size: usize) -> usize {
+    assert!(
+        actual_len > 0 && actual_len <= max_batch_size,
+        "actual_len ({actual_len}) must be in 1..={max_batch_size}"
+    );
+    actual_len
+        .checked_next_power_of_two()
+        .unwrap_or(max_batch_size)
+        .min(max_batch_size)
+}
+
 pub(super) fn eval_batch_on_device(
     model: &PolicyValueNet,
     device: &Device,
     boards: &[EncodedBoard],
+    max_batch_size: usize,
 ) -> Vec<EvalOutput> {
-    let xs = encoded_boards_to_tensor(boards, device);
+    let padded_len = bucketed_batch_size(boards.len(), max_batch_size);
+    let xs = encoded_boards_to_tensor(boards, padded_len, device);
     let (data, row_len) = model.forward_flat(xs);
-    assert_eq!(data.len(), boards.len() * row_len);
+    assert_eq!(data.len(), padded_len * row_len);
     let batch_data = Arc::new(data);
     (0..boards.len())
         .map(|i| EvalOutput::new(Arc::clone(&batch_data), i * row_len, row_len))
@@ -104,7 +117,9 @@ fn run_batched_games<T: Send>(
             })
             .collect();
 
-        server.serve_all(|model_id, reqs| eval_batch_on_device(models[model_id], device, reqs));
+        server.serve_all(|model_id, reqs| {
+            eval_batch_on_device(models[model_id], device, reqs, inference_batch_size.get())
+        });
         drop(server);
 
         let mut all_games = Vec::with_capacity(num_games);
@@ -1017,8 +1032,9 @@ mod tests {
             });
 
             let models = [&model_a, &model_b];
-            server
-                .serve_all(|model_id, reqs| eval_batch_on_device(models[model_id], &device, reqs));
+            server.serve_all(|model_id, reqs| {
+                eval_batch_on_device(models[model_id], &device, reqs, 4)
+            });
             handle.join().unwrap()
         });
         assert_eq!(batched_vp, direct_vp);
@@ -1050,7 +1066,7 @@ mod tests {
             server.serve_all(|model_id, reqs| {
                 assert_eq!(model_id, 0);
                 max_batch_seen = max_batch_seen.max(reqs.len());
-                eval_batch_on_device(&model_a, &device, reqs)
+                eval_batch_on_device(&model_a, &device, reqs, 4)
             });
 
             handles
@@ -1134,7 +1150,7 @@ mod tests {
                 || served.get() >= 1,
                 |_, reqs| {
                     served.set(served.get() + 1);
-                    eval_batch_on_device(&model, &device, reqs)
+                    eval_batch_on_device(&model, &device, reqs, 4)
                 },
             );
             server.close();
@@ -1396,5 +1412,126 @@ mod tests {
         assert_eq!(stats.as_black.games(), 3);
         assert!(stats.total_plies >= 6);
         assert!((0.0..=1.0).contains(&stats.score()));
+    }
+
+    #[test]
+    fn test_bucketed_batch_size() {
+        let cases: &[(usize, &[(usize, usize)])] = &[
+            (1, &[(1, 1)]),
+            (
+                8,
+                &[
+                    (1, 1),
+                    (2, 2),
+                    (3, 4),
+                    (4, 4),
+                    (5, 8),
+                    (6, 8),
+                    (7, 8),
+                    (8, 8),
+                ],
+            ),
+            (
+                128,
+                &[
+                    (1, 1),
+                    (2, 2),
+                    (3, 4),
+                    (5, 8),
+                    (9, 16),
+                    (17, 32),
+                    (33, 64),
+                    (64, 64),
+                    (65, 128),
+                    (128, 128),
+                ],
+            ),
+            (3, &[(1, 1), (2, 2), (3, 3)]),
+            (6, &[(1, 1), (2, 2), (3, 4), (4, 4), (5, 6), (6, 6)]),
+            (
+                96,
+                &[(1, 1), (32, 32), (33, 64), (64, 64), (65, 96), (96, 96)],
+            ),
+        ];
+
+        for &(max_batch_size, expected) in cases {
+            for &(actual_len, want) in expected {
+                assert_eq!(
+                    bucketed_batch_size(actual_len, max_batch_size),
+                    want,
+                    "actual_len={actual_len}, max_batch_size={max_batch_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_eval_batch_on_device_padding_invariance() {
+        let device = Device::flex();
+        let num_moves = all_possible_moves_idx(6, 6).len();
+        let model = PolicyValueNet::new(6, 6, num_moves, NNConfig::default(), &device);
+
+        let los_alamos = presets::los_alamos();
+        let after_white = {
+            let mut b = los_alamos.clone();
+            let mv = moves::all_legal_moves(&b, Player::White)[0];
+            b.make_move(mv);
+            b
+        };
+        let after_black = {
+            let mut b = after_white.clone();
+            let mv = moves::all_legal_moves(&b, Player::Black)[0];
+            b.make_move(mv);
+            b
+        };
+        let sparse = BoardSquare::<6, 6>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+            (Coord::new(5, 5), Piece::new(Player::Black, Type::King)),
+            (Coord::new(2, 3), Piece::new(Player::White, Type::Rook)),
+        ]);
+
+        let items = [
+            (&los_alamos, Player::White),
+            (&los_alamos, Player::Black),
+            (&after_white, Player::Black),
+            (&after_black, Player::White),
+            (&sparse, Player::White),
+        ];
+
+        let expected: Vec<(f32, Vec<f32>)> = items
+            .iter()
+            .map(|&(board, player)| {
+                let xs = crate::nn::boards_to_tensor([(board, player)], &device);
+                let (data, row_len) = model.forward_flat(xs);
+                assert_eq!(data.len(), row_len);
+                (data[0], data[1..].to_vec())
+            })
+            .collect();
+        let encoded: Vec<EncodedBoard> = items
+            .iter()
+            .map(|&(board, player)| EncodedBoard::encode(board, player))
+            .collect();
+
+        for (actual_len, max_batch_size) in [(3, 8), (5, 6)] {
+            let outputs =
+                eval_batch_on_device(&model, &device, &encoded[..actual_len], max_batch_size);
+            assert_eq!(outputs.len(), actual_len);
+            for (i, (out, (exp_v, exp_logits))) in
+                outputs.iter().zip(&expected[..actual_len]).enumerate()
+            {
+                assert!(
+                    (out.value() - exp_v).abs() < 1e-5,
+                    "bucket ({actual_len}/{max_batch_size}) item {i}: value {} != {exp_v}",
+                    out.value()
+                );
+                assert_eq!(out.policy_logits().len(), exp_logits.len());
+                for (j, (&got, &want)) in out.policy_logits().iter().zip(exp_logits).enumerate() {
+                    assert!(
+                        (got - want).abs() < 1e-5,
+                        "bucket ({actual_len}/{max_batch_size}) item {i} logit {j}: {got} != {want}"
+                    );
+                }
+            }
+        }
     }
 }

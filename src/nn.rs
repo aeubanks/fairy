@@ -279,23 +279,33 @@ impl EncodedBoard {
     }
 }
 
-pub(crate) fn encoded_boards_to_tensor(boards: &[EncodedBoard], device: &Device) -> Tensor<4> {
+pub(crate) fn encoded_boards_to_tensor(
+    boards: &[EncodedBoard],
+    padded_batch_size: usize,
+    device: &Device,
+) -> Tensor<4> {
     let first = boards
         .first()
         .expect("encoded_boards_to_tensor requires at least one board");
+    assert!(
+        padded_batch_size >= boards.len(),
+        "padded_batch_size ({padded_batch_size}) must be >= boards.len() ({})",
+        boards.len()
+    );
     let height = first.height;
     let width = first.width;
     let board_len = NUM_PLANES * height * width;
 
-    let mut data = Vec::with_capacity(boards.len() * board_len);
+    let mut data = Vec::with_capacity(padded_batch_size * board_len);
     for board in boards {
         assert_eq!((board.height, board.width), (height, width));
         debug_assert_eq!(board.data.len(), board_len);
         data.extend_from_slice(&board.data);
     }
+    data.resize(padded_batch_size * board_len, 0.0);
 
     Tensor::from_data(
-        TensorData::new(data, [boards.len(), NUM_PLANES, height, width]),
+        TensorData::new(data, [padded_batch_size, NUM_PLANES, height, width]),
         device,
     )
 }
@@ -693,13 +703,28 @@ mod tests {
                 .iter()
                 .map(|&(board, player)| EncodedBoard::encode(board, player))
                 .collect();
-            let actual = encoded_boards_to_tensor(&encoded, &dev);
+            let actual = encoded_boards_to_tensor(&encoded, encoded.len(), &dev);
             assert_eq!(actual.dims(), expected.dims());
             assert_eq!(
                 actual.into_data().try_to_vec::<f32>().unwrap(),
                 expected.into_data().try_to_vec::<f32>().unwrap()
             );
         }
+
+        // Verify zero-padding preserves real rows and zeroes the padded tail.
+        let encoded_3: Vec<EncodedBoard> = items[..3]
+            .iter()
+            .map(|&(board, player)| EncodedBoard::encode(board, player))
+            .collect();
+        let expected_3 = boards_to_tensor(items[..3].iter().copied(), &dev)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        let padded = encoded_boards_to_tensor(&encoded_3, 8, &dev);
+        assert_eq!(padded.dims(), [8, NUM_PLANES, 6, 6]);
+        let padded_data = padded.into_data().try_to_vec::<f32>().unwrap();
+        assert_eq!(&padded_data[..expected_3.len()], expected_3.as_slice());
+        assert!(padded_data[expected_3.len()..].iter().all(|&v| v == 0.0));
 
         // Verify non-square dimensions preserve [batch, planes, height, width] layout.
         let rect = BoardSquare::<6, 7>::with_pieces(&[
@@ -712,7 +737,7 @@ mod tests {
             .iter()
             .map(|&(board, player)| EncodedBoard::encode(board, player))
             .collect();
-        let actual_rect = encoded_boards_to_tensor(&encoded_rect, &dev);
+        let actual_rect = encoded_boards_to_tensor(&encoded_rect, encoded_rect.len(), &dev);
         assert_eq!(actual_rect.dims(), [2, NUM_PLANES, 7, 6]);
         assert_eq!(
             actual_rect.into_data().try_to_vec::<f32>().unwrap(),

@@ -869,7 +869,14 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             state.pending.num_games() >= num_games_per_epoch
                         },
-                        |_model_id, reqs| eval_batch_on_device(eval_model, &device, reqs),
+                        |_model_id, reqs| {
+                            eval_batch_on_device(
+                                eval_model,
+                                &device,
+                                reqs,
+                                inference_batch_size.get(),
+                            )
+                        },
                     );
                 }
                 // Drop the inference copy before training to avoid retaining duplicate GPU weights.
