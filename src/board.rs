@@ -503,25 +503,19 @@ pub mod presets {
         )
     }
 
-    fn set_nth_empty(mut n: usize, pieces: &mut [Option<Type>], ty: Type) {
-        let mut i = 0;
-        loop {
-            while pieces[i].is_some() {
-                i += 1;
-            }
-            if n == 0 {
-                break;
-            } else {
-                n -= 1;
-            }
-        }
-        pieces[i] = Some(ty);
+    fn set_nth_empty(n: usize, pieces: &mut [Option<Type>], ty: Type) {
+        let slot = pieces
+            .iter_mut()
+            .filter(|slot| slot.is_none())
+            .nth(n)
+            .expect("not enough empty slots");
+        *slot = Some(ty);
     }
 
     pub fn chess960<R: Rng>(rng: &mut R) -> BoardSquare<8, 8> {
         let mut pieces = [None; 8];
-        set_nth_empty(rng.gen_range(0..4) * 2, &mut pieces, Bishop);
-        set_nth_empty(rng.gen_range(0..4) * 2 + 1, &mut pieces, Bishop);
+        pieces[rng.gen_range(0..4) * 2] = Some(Bishop);
+        pieces[rng.gen_range(0..4) * 2 + 1] = Some(Bishop);
         set_nth_empty(rng.gen_range(0..6), &mut pieces, Queen);
         set_nth_empty(rng.gen_range(0..5), &mut pieces, Knight);
         set_nth_empty(rng.gen_range(0..4), &mut pieces, Knight);
@@ -1022,12 +1016,114 @@ mod tests {
         presets::classical();
         presets::los_alamos();
         presets::embassy();
+    }
 
-        let mut rng = rand::thread_rng();
-        for _ in 0..10 {
-            presets::chess960(&mut rng);
-            presets::capablanca_random(&mut rng);
+    #[test]
+    fn test_random_presets_invariants() {
+        use CastleSide::*;
+        use rand::SeedableRng;
+        use rand::rngs::StdRng;
+        use std::collections::HashSet;
+
+        fn assert_random_preset_layout<const W: usize>(
+            board: &BoardSquare<W, 8>,
+            mut expected_types: [Type; W],
+        ) -> [Type; W] {
+            let mut back_rank = [King; W];
+            for (x, slot) in back_rank.iter_mut().enumerate() {
+                let xi = x as i8;
+                let wp = board.get(Coord::new(xi, 0)).unwrap();
+                assert_eq!(wp.player(), White);
+                *slot = wp.ty();
+                assert_eq!(board.get(Coord::new(xi, 7)), Some(Piece::new(Black, *slot)));
+                assert_eq!(board.get(Coord::new(xi, 1)), Some(Piece::new(White, Pawn)));
+                assert_eq!(board.get(Coord::new(xi, 6)), Some(Piece::new(Black, Pawn)));
+                for y in 2..6 {
+                    assert_eq!(board.get(Coord::new(xi, y)), None);
+                }
+            }
+
+            let mut sorted_actual = back_rank;
+            sorted_actual.sort_by_key(|t| *t as u8);
+            expected_types.sort_by_key(|t| *t as u8);
+            assert_eq!(sorted_actual, expected_types);
+
+            let bishops: Vec<usize> = back_rank
+                .iter()
+                .enumerate()
+                .filter_map(|(x, &t)| (t == Bishop).then_some(x))
+                .collect();
+            assert_eq!(bishops.len(), 2);
+            assert_ne!(bishops[0] % 2, bishops[1] % 2);
+
+            let rooks: Vec<usize> = back_rank
+                .iter()
+                .enumerate()
+                .filter_map(|(x, &t)| (t == Rook).then_some(x))
+                .collect();
+            let king_x = back_rank.iter().position(|&t| t == King).unwrap();
+            assert_eq!(rooks.len(), 2);
+            assert!(rooks[0] < king_x && king_x < rooks[1]);
+
+            assert_eq!(
+                board.get_castling_rights(White, Left),
+                Some(Coord::new(rooks[0] as i8, 0))
+            );
+            assert_eq!(
+                board.get_castling_rights(White, Right),
+                Some(Coord::new(rooks[1] as i8, 0))
+            );
+            assert_eq!(
+                board.get_castling_rights(Black, Left),
+                Some(Coord::new(rooks[0] as i8, 7))
+            );
+            assert_eq!(
+                board.get_castling_rights(Black, Right),
+                Some(Coord::new(rooks[1] as i8, 7))
+            );
+
+            back_rank
         }
+
+        let mut rng = StdRng::seed_from_u64(1);
+        let mut seen_960 = HashSet::new();
+        for _ in 0..100 {
+            let board = presets::chess960(&mut rng);
+            let rank = assert_random_preset_layout(
+                &board,
+                [Rook, Knight, Bishop, Queen, King, Bishop, Knight, Rook],
+            );
+            seen_960.insert(rank);
+        }
+        assert!(
+            seen_960.len() > 50,
+            "got only {} unique layouts",
+            seen_960.len()
+        );
+
+        let mut rng = StdRng::seed_from_u64(2);
+        let mut seen_capa = HashSet::new();
+        let mut queen_parities = [false; 2];
+        for _ in 0..100 {
+            let board = presets::capablanca_random(&mut rng);
+            let rank = assert_random_preset_layout(
+                &board,
+                [
+                    Rook, Knight, Bishop, Queen, King, Empress, Cardinal, Bishop, Knight, Rook,
+                ],
+            );
+            let queen_x = rank.iter().position(|&t| t == Queen).unwrap();
+            let cardinal_x = rank.iter().position(|&t| t == Cardinal).unwrap();
+            assert_ne!(queen_x % 2, cardinal_x % 2);
+            queen_parities[queen_x % 2] = true;
+            seen_capa.insert(rank);
+        }
+        assert!(
+            seen_capa.len() > 50,
+            "got only {} unique layouts",
+            seen_capa.len()
+        );
+        assert_eq!(queen_parities, [true, true]);
     }
     #[test]
     fn test_classical_castling() {
