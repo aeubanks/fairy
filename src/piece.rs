@@ -184,9 +184,14 @@ mod tests {
 
     #[test]
     fn test_piece() {
-        let p = Piece::new(White, King);
-        assert_eq!(p.player(), White);
-        assert_eq!(p.ty(), King);
+        for player in Player::all() {
+            for ty in Type::all() {
+                let p = Piece::new(player, ty);
+                assert_eq!(p.player(), player);
+                assert_eq!(p.ty(), ty);
+                assert_eq!(Piece::from_val(p.val()), p);
+            }
+        }
     }
 
     #[test]

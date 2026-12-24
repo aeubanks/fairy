@@ -1013,9 +1013,37 @@ mod tests {
     }
     #[test]
     fn test_premade_boards() {
-        presets::classical();
-        presets::los_alamos();
-        presets::embassy();
+        use CastleSide::*;
+        let board = presets::embassy();
+        let expected_back_rank = [
+            Rook, Knight, Bishop, Queen, King, Empress, Cardinal, Bishop, Knight, Rook,
+        ];
+        for (x, &ty) in expected_back_rank.iter().enumerate() {
+            let xi = x as i8;
+            assert_eq!(board.get(Coord::new(xi, 0)), Some(Piece::new(White, ty)));
+            assert_eq!(board.get(Coord::new(xi, 7)), Some(Piece::new(Black, ty)));
+            assert_eq!(board.get(Coord::new(xi, 1)), Some(Piece::new(White, Pawn)));
+            assert_eq!(board.get(Coord::new(xi, 6)), Some(Piece::new(Black, Pawn)));
+            for y in 2..6 {
+                assert_eq!(board.get(Coord::new(xi, y)), None);
+            }
+        }
+        assert_eq!(
+            board.get_castling_rights(White, Left),
+            Some(Coord::new(0, 0))
+        );
+        assert_eq!(
+            board.get_castling_rights(White, Right),
+            Some(Coord::new(9, 0))
+        );
+        assert_eq!(
+            board.get_castling_rights(Black, Left),
+            Some(Coord::new(0, 7))
+        );
+        assert_eq!(
+            board.get_castling_rights(Black, Right),
+            Some(Coord::new(9, 7))
+        );
     }
 
     #[test]

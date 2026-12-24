@@ -154,18 +154,29 @@ fn tb_results_to_tensor_value<const W: usize, const H: usize>(
     Tensor::from_data(TensorData::new(ts, [len]), device)
 }
 
-pub fn train_nn_tablebase_policy<const W: usize, const H: usize>(
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyEpochMetrics {
+    pub train_loss: f32,
+    pub eval_accuracy: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ValueEpochMetrics {
+    pub train_loss: f32,
+    pub eval_mse: f32,
+}
+
+fn train_policy_with_tablebase<const W: usize, const H: usize>(
+    tb: &Tablebase<W, H>,
     num_epochs: usize,
     num_boards_per_epoch: usize,
     num_boards_to_evaluate: usize,
     nn_config: NNConfig,
     compute_device: ComputeDevice,
-) {
+) -> Option<PolicyEpochMetrics> {
     let device = compute_device.to_burn_device();
     let train_device = device.clone().autodiff();
     info!("training tablebase policy NN on device {compute_device}");
-
-    let tb = tablebase::<W, H>();
 
     let mut model = PolicyNet::new(W, H, 3, nn_config, &train_device);
     let mut optim = AdamConfig::new().init();
@@ -178,54 +189,79 @@ pub fn train_nn_tablebase_policy<const W: usize, const H: usize>(
         }
         (
             boards_to_tensor(evaluate_boards.iter().map(|b| (b, Player::White)), &device),
-            tb_results_to_tensor_policy(&evaluate_boards, &tb, &device),
+            tb_results_to_tensor_policy(&evaluate_boards, tb, &device),
         )
     };
 
+    let mut last_metrics = None;
     for epoch in 0..num_epochs {
         let timer = Timer::new();
         // train
-        {
+        let train_loss: f32 = {
             let mut boards = Vec::with_capacity(num_boards_per_epoch);
             for _ in 0..num_boards_per_epoch {
                 boards.push(rand_board_for_tablebase());
             }
             let xs = boards_to_tensor(boards.iter().map(|b| (b, Player::White)), &train_device);
-            let targets = tb_results_to_tensor_policy(&boards, &tb, &train_device);
+            let targets = tb_results_to_tensor_policy(&boards, tb, &train_device);
 
             let loss = loss_fn.forward(model.forward(xs), targets);
+            let train_loss: f32 = loss.clone().into_scalar();
             let grads = loss.backward();
             let grads = GradientsParams::from_grads(grads, &model);
             model = optim.step(0.001, model, grads);
-        }
+            train_loss
+        };
 
         // evaluate
         {
             let logits = model.valid().forward(evaluate_xs.clone());
             let preds = logits.argmax(1).reshape([num_boards_to_evaluate]);
-            let acc: f32 = preds
+            let eval_accuracy: f32 = preds
                 .equal(evaluate_targets.clone())
                 .float()
                 .mean()
                 .into_scalar();
             let elapsed = timer.elapsed();
-            info!("epoch {epoch}: accuracy {acc:.3} ({elapsed:?})");
+            info!("epoch {epoch}: accuracy {eval_accuracy:.3} ({elapsed:?})");
+            last_metrics = Some(PolicyEpochMetrics {
+                train_loss,
+                eval_accuracy,
+            });
         }
     }
+    last_metrics
 }
 
-pub fn train_nn_tablebase_value<const W: usize, const H: usize>(
+pub fn train_nn_tablebase_policy<const W: usize, const H: usize>(
     num_epochs: usize,
     num_boards_per_epoch: usize,
     num_boards_to_evaluate: usize,
     nn_config: NNConfig,
     compute_device: ComputeDevice,
-) {
+) -> Option<PolicyEpochMetrics> {
+    let tb = tablebase::<W, H>();
+    train_policy_with_tablebase(
+        &tb,
+        num_epochs,
+        num_boards_per_epoch,
+        num_boards_to_evaluate,
+        nn_config,
+        compute_device,
+    )
+}
+
+fn train_value_with_tablebase<const W: usize, const H: usize>(
+    tb: &Tablebase<W, H>,
+    num_epochs: usize,
+    num_boards_per_epoch: usize,
+    num_boards_to_evaluate: usize,
+    nn_config: NNConfig,
+    compute_device: ComputeDevice,
+) -> Option<ValueEpochMetrics> {
     let device = compute_device.to_burn_device();
     let train_device = device.clone().autodiff();
     info!("training tablebase value NN on device {compute_device}");
-
-    let tb = tablebase::<W, H>();
 
     let mut model = ValueNet::new(W, H, nn_config, &train_device);
     let mut optim = AdamConfig::new().init();
@@ -237,30 +273,33 @@ pub fn train_nn_tablebase_value<const W: usize, const H: usize>(
         }
         (
             boards_to_tensor(evaluate_boards.iter().map(|b| (b, Player::White)), &device),
-            tb_results_to_tensor_value(&evaluate_boards, &tb, &device),
+            tb_results_to_tensor_value(&evaluate_boards, tb, &device),
         )
     };
 
+    let mut last_metrics = None;
     for epoch in 0..num_epochs {
         let timer = Timer::new();
         // train
-        {
+        let train_loss: f32 = {
             let mut boards = Vec::with_capacity(num_boards_per_epoch);
             for _ in 0..num_boards_per_epoch {
                 boards.push(rand_board_for_tablebase());
             }
             let xs = boards_to_tensor(boards.iter().map(|b| (b, Player::White)), &train_device);
-            let targets = tb_results_to_tensor_value(&boards, &tb, &train_device);
+            let targets = tb_results_to_tensor_value(&boards, tb, &train_device);
 
             let loss = MseLoss::new().forward(model.forward(xs), targets, Reduction::Mean);
+            let train_loss: f32 = loss.clone().into_scalar();
             let grads = loss.backward();
             let grads = GradientsParams::from_grads(grads, &model);
             model = optim.step(0.001, model, grads);
-        }
+            train_loss
+        };
 
         // evaluate
         {
-            let error: f32 = MseLoss::new()
+            let eval_mse: f32 = MseLoss::new()
                 .forward(
                     model.valid().forward(evaluate_xs.clone()),
                     evaluate_targets.clone(),
@@ -268,9 +307,32 @@ pub fn train_nn_tablebase_value<const W: usize, const H: usize>(
                 )
                 .into_scalar();
             let elapsed = timer.elapsed();
-            info!("epoch {epoch:3}: error {error:.3} ({elapsed:?})");
+            info!("epoch {epoch:3}: error {eval_mse:.3} ({elapsed:?})");
+            last_metrics = Some(ValueEpochMetrics {
+                train_loss,
+                eval_mse,
+            });
         }
     }
+    last_metrics
+}
+
+pub fn train_nn_tablebase_value<const W: usize, const H: usize>(
+    num_epochs: usize,
+    num_boards_per_epoch: usize,
+    num_boards_to_evaluate: usize,
+    nn_config: NNConfig,
+    compute_device: ComputeDevice,
+) -> Option<ValueEpochMetrics> {
+    let tb = tablebase::<W, H>();
+    train_value_with_tablebase(
+        &tb,
+        num_epochs,
+        num_boards_per_epoch,
+        num_boards_to_evaluate,
+        nn_config,
+        compute_device,
+    )
 }
 
 #[cfg(test)]
@@ -278,12 +340,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_train_nn_tablebase_policy() {
-        train_nn_tablebase_policy::<4, 4>(1, 3, 1, NNConfig::default(), ComputeDevice::Cpu);
-    }
+    fn test_train_nn_tablebase_policy_and_value() {
+        let tb = tablebase::<4, 4>();
 
-    #[test]
-    fn test_train_nn_tablebase_value() {
-        train_nn_tablebase_value::<4, 4>(1, 3, 1, NNConfig::default(), ComputeDevice::Cpu);
+        let policy =
+            train_policy_with_tablebase(&tb, 2, 3, 2, NNConfig::default(), ComputeDevice::Cpu)
+                .expect("expected policy metrics");
+        assert!(policy.train_loss.is_finite() && policy.train_loss >= 0.0);
+        assert!((0.0..=1.0).contains(&policy.eval_accuracy));
+
+        let value =
+            train_value_with_tablebase(&tb, 2, 3, 2, NNConfig::default(), ComputeDevice::Cpu)
+                .expect("expected value metrics");
+        assert!(value.train_loss.is_finite() && value.train_loss >= 0.0);
+        assert!(value.eval_mse.is_finite() && value.eval_mse >= 0.0);
     }
 }
