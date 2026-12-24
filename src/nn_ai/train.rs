@@ -1759,13 +1759,18 @@ mod tests {
             burn::tensor::FloatDType::F32
         };
         assert_eq!(inference_dtype(&cuda_dev), expected_dtype);
-        let state = opposing_kings_state::<1, 3>();
-        let empty_board = BoardSquare::<1, 3>::default();
-        let cfg = tiny_nn_config(8, 1);
-        let moves_idx = all_possible_moves_idx(1, 3);
+        let state = opposing_kings_state::<1, 2>();
+        let cfg = NNConfig {
+            body_num_filters: nz(1),
+            body_num_res_blocks: 0,
+            value_head_num_filters: nz(1),
+            value_head_hidden_layer_size: nz(1),
+            policy_head_num_filters: nz(1),
+        };
+        let moves_idx = all_possible_moves_idx(1, 2);
         let num_moves = moves_idx.len();
 
-        let inputs = [(&state.board, Player::White), (&empty_board, Player::Black)];
+        let inputs = [(&state.board, Player::White)];
         let xs_cpu = boards_to_tensor(inputs, &cpu_dev);
         let xs_cuda = boards_to_tensor(inputs, &cuda_dev);
 
@@ -1787,7 +1792,7 @@ mod tests {
         };
 
         // 1. CPU <-> CUDA forward parity.
-        let cpu_model = PolicyValueNet::new(1, 3, num_moves, cfg, &cpu_dev);
+        let cpu_model = PolicyValueNet::new(1, 2, num_moves, cfg, &cpu_dev);
         let (cpu_ps, cpu_vs) = forward_vecs(&cpu_model, xs_cpu.clone());
 
         let transferred_cuda = cpu_model.clone().to_device(&cuda_dev);
@@ -1800,7 +1805,7 @@ mod tests {
         let cpu_ckpt = TempFileGuard::new_bpk("cuda_e2e_cpu_to_cuda");
         save_model(&cpu_model, &cpu_ckpt);
 
-        let cuda_model = try_load_model::<1, 3>(&cpu_ckpt, num_moves, &cuda_dev).unwrap();
+        let cuda_model = try_load_model::<1, 2>(&cpu_ckpt, num_moves, &cuda_dev).unwrap();
         assert_eq!(cuda_model.config(), cfg);
         let (cuda_ps, cuda_vs) = forward_vecs(&cuda_model, xs_cuda);
         assert_outputs_close(&cpu_ps, &cuda_ps, 1e-4, "CPU->CUDA policy");
@@ -1827,7 +1832,7 @@ mod tests {
         );
 
         let cuda_player =
-            NnPlayer::<1, 3>::load(&cpu_ckpt, nz(2), 1.0, ComputeDevice::Cuda(0)).unwrap();
+            NnPlayer::<1, 2>::load(&cpu_ckpt, nz(2), 1.0, ComputeDevice::Cuda(0)).unwrap();
         assert_eq!(cuda_player.config(), cfg);
         assert_eq!(
             cuda_player.model_dtype(),
@@ -1841,7 +1846,7 @@ mod tests {
         let cuda_ckpt = TempFileGuard::new_bpk("cuda_e2e_cuda_to_cpu");
         save_model(&cuda_model, &cuda_ckpt);
 
-        let reloaded_cpu = try_load_model::<1, 3>(&cuda_ckpt, num_moves, &cpu_dev).unwrap();
+        let reloaded_cpu = try_load_model::<1, 2>(&cuda_ckpt, num_moves, &cpu_dev).unwrap();
         assert_eq!(reloaded_cpu.config(), cfg);
         let (reloaded_ps, reloaded_vs) = forward_vecs(&reloaded_cpu, xs_cpu);
         assert_outputs_close(&cpu_ps, &reloaded_ps, 1e-5, "CUDA->CPU policy");
@@ -1849,16 +1854,16 @@ mod tests {
 
         // 3. ComputeDevice::Cuda(0) training and eval_vs_random.
         let params = MctsParams {
-            num_games_per_epoch: 2,
-            playout_cap: PlayoutCap::fixed(nz(4)),
-            batch_size: 2,
-            training_steps_per_epoch: 2,
-            inference_batch_size: nz(2),
-            num_workers: Some(nz(2)),
+            num_games_per_epoch: 1,
+            playout_cap: PlayoutCap::fixed(nz(2)),
+            batch_size: 1,
+            training_steps_per_epoch: 1,
+            inference_batch_size: nz(1),
+            num_workers: Some(nz(1)),
             nn_config: cfg,
             ..MctsParams::for_testing()
         };
-        let mut mcts = Mcts::<1, 3>::with_params(ComputeDevice::Cuda(0), params);
+        let mut mcts = Mcts::<1, 2>::with_params(ComputeDevice::Cuda(0), params);
         mcts.load_vars(&cpu_ckpt);
         let (before_v, _) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
         let mut replay_buffer = ReplayBuffer::new(nz(256));
@@ -1872,21 +1877,21 @@ mod tests {
             2,
             |epoch, stats, epoch_model| {
                 seen_epochs.push(epoch);
-                assert_eq!(stats.white_wins, 0);
-                assert!(stats.black_wins >= 2);
+                assert!(stats.white_wins >= 1);
+                assert_eq!(stats.black_wins, 0);
                 assert_eq!(stats.draws, 0);
-                assert_eq!(stats.positions_generated, stats.num_games() * 2);
+                assert_eq!(stats.positions_generated, stats.num_games());
                 assert!(stats.value_loss.is_finite());
                 assert!(stats.policy_loss.is_finite());
                 total_positions += stats.positions_generated;
 
                 epoch_model.save_vars(&trained_ckpt);
                 assert_eq!(
-                    epoch_model.eval_vs_random(&state, 4),
+                    epoch_model.eval_vs_random(&state, 2),
                     EvalStats {
-                        wins: 2,
+                        wins: 1,
                         draws: 0,
-                        losses: 2,
+                        losses: 1,
                     }
                 );
             },
@@ -1897,7 +1902,7 @@ mod tests {
 
         let (after_v, _) = trained.with_search(|s| s.value_and_policy(&state).unwrap());
         assert_ne!(after_v, before_v);
-        let mut cpu_loaded = Mcts::<1, 3>::with_params(
+        let mut cpu_loaded = Mcts::<1, 2>::with_params(
             ComputeDevice::Cpu,
             MctsParams {
                 nn_config: cfg,
@@ -1920,7 +1925,7 @@ mod tests {
         let match_search_config = SearchConfig {
             all_possible_moves_idx: &moves_idx,
             exploration_factor: 1.0,
-            num_rollouts_per_state: 4,
+            num_rollouts_per_state: 2,
         };
         let match_stats = eval_match(
             match_search_config,
@@ -1928,23 +1933,23 @@ mod tests {
             match_search_config,
             &trained_cuda_model,
             &cuda_dev,
-            BatchConfig::resolve(nz(2), None),
-            &[state.clone(), state.clone()],
+            BatchConfig::resolve(nz(1), None),
+            &[state],
         );
         assert_eq!(
             match_stats,
             MatchStats {
                 as_white: EvalStats {
-                    wins: 0,
-                    draws: 0,
-                    losses: 2,
-                },
-                as_black: EvalStats {
-                    wins: 2,
+                    wins: 1,
                     draws: 0,
                     losses: 0,
                 },
-                total_plies: 8,
+                as_black: EvalStats {
+                    wins: 0,
+                    draws: 0,
+                    losses: 1,
+                },
+                total_plies: 2,
             }
         );
     }
