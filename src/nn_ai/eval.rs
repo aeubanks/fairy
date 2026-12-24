@@ -20,31 +20,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const DEFAULT_INFERENCE_BATCH_SIZE: NonZeroUsize = NonZeroUsize::new(128).unwrap();
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(super) enum EvalExecution {
-    Direct {
-        num_workers: Option<NonZeroUsize>,
-    },
-    Batched {
-        inference_batch_size: NonZeroUsize,
-        num_workers: NonZeroUsize,
-    },
+pub(super) struct BatchConfig {
+    pub(super) inference_batch_size: NonZeroUsize,
+    pub(super) num_workers: NonZeroUsize,
 }
 
-impl EvalExecution {
-    pub(super) fn for_device(
-        compute_device: ComputeDevice,
+impl BatchConfig {
+    pub(super) fn resolve(
         inference_batch_size: NonZeroUsize,
         num_workers: Option<NonZeroUsize>,
     ) -> Self {
-        match compute_device {
-            ComputeDevice::Cpu => Self::Direct { num_workers },
-            ComputeDevice::Cuda(_) => Self::Batched {
-                inference_batch_size,
-                num_workers: num_workers.unwrap_or_else(|| {
-                    NonZeroUsize::new(inference_batch_size.get().saturating_mul(2))
-                        .expect("non-zero batch size * 2 is non-zero")
-                }),
-            },
+        Self {
+            inference_batch_size,
+            num_workers: num_workers.unwrap_or_else(|| {
+                NonZeroUsize::new(inference_batch_size.get().saturating_mul(2))
+                    .expect("non-zero batch size * 2 is non-zero")
+            }),
         }
     }
 }
@@ -111,17 +102,16 @@ fn run_batched_games<T: Send>(
     models: &[&PolicyValueNet],
     device: &Device,
     num_games: usize,
-    inference_batch_size: NonZeroUsize,
-    num_workers: NonZeroUsize,
+    batch: BatchConfig,
     run_game: impl Fn(usize, &BatchWorker<EncodedBoard, EvalOutput>) -> Result<T, Stopped> + Sync,
 ) -> Vec<T> {
     assert!(!models.is_empty(), "models must not be empty");
     assert!(num_games > 0, "num_games must be positive");
-    let worker_count = num_workers.get().min(num_games);
+    let worker_count = batch.num_workers.get().min(num_games);
     let (mut server, workers) = BatchQueue::channel(
         models.len(),
         worker_count,
-        inference_batch_size.get(),
+        batch.inference_batch_size.get(),
         DEFAULT_FLUSH_TIMEOUT,
     );
     let next_game = AtomicUsize::new(0);
@@ -150,7 +140,12 @@ fn run_batched_games<T: Send>(
 
         server.serve_all_pipelined(
             |model_id, reqs| {
-                InFlightEval::submit(models[model_id], device, reqs, inference_batch_size.get())
+                InFlightEval::submit(
+                    models[model_id],
+                    device,
+                    reqs,
+                    batch.inference_batch_size.get(),
+                )
             },
             InFlightEval::finish,
         );
@@ -172,45 +167,6 @@ fn run_batched_games<T: Send>(
             std::panic::resume_unwind(payload);
         }
         assert_eq!(all_games.len(), num_games);
-        all_games
-    })
-}
-
-fn run_parallel_games<T: Send>(
-    num_games: usize,
-    num_workers: Option<NonZeroUsize>,
-    run_game: impl Fn(usize) -> T + Sync,
-) -> Vec<T> {
-    assert!(num_games > 0, "num_games must be positive");
-    let num_threads = num_workers
-        .map(NonZeroUsize::get)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(usize::from)
-                .unwrap_or(1)
-        })
-        .min(num_games);
-    let next_game = AtomicUsize::new(0);
-    let run_worker = || {
-        let mut games = Vec::new();
-        loop {
-            let g = next_game.fetch_add(1, Ordering::Relaxed);
-            if g >= num_games {
-                break;
-            }
-            games.push(run_game(g));
-        }
-        games
-    };
-    std::thread::scope(|s| {
-        let handles: Vec<_> = (1..num_threads).map(|_| s.spawn(run_worker)).collect();
-        let mut all_games = run_worker();
-        for handle in handles {
-            match handle.join() {
-                Ok(games) => all_games.extend(games),
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
         all_games
     })
 }
@@ -300,7 +256,7 @@ pub(super) fn eval_vs_random<const W: usize, const H: usize>(
     config: SearchConfig<'_>,
     model: &PolicyValueNet,
     device: &Device,
-    exec: EvalExecution,
+    batch: BatchConfig,
     starting_state: &BoardState<W, H>,
     num_games: usize,
 ) -> EvalStats {
@@ -308,37 +264,17 @@ pub(super) fn eval_vs_random<const W: usize, const H: usize>(
         num_games > 0 && num_games.is_multiple_of(2),
         "eval num_games must be positive and even: {num_games}"
     );
-    let play_one =
-        |g: usize, search: &MctsSearch<'_, W, H>| -> Result<(Player, GameOutcome), Stopped> {
-            let model_player = if g.is_multiple_of(2) {
-                Player::White
-            } else {
-                Player::Black
-            };
-            let mut rng = thread_rng();
-            let outcome = play_vs_random(search, starting_state, model_player, &mut rng)?;
-            Ok((model_player, outcome))
+    let results = run_batched_games(&[model], device, num_games, batch, |g, worker| {
+        let model_player = if g.is_multiple_of(2) {
+            Player::White
+        } else {
+            Player::Black
         };
-    let results = match exec {
-        EvalExecution::Direct { num_workers } => run_parallel_games(num_games, num_workers, |g| {
-            let search = MctsSearch::direct(config, model, device);
-            play_one(g, &search).expect("Direct evaluator cannot stop")
-        }),
-        EvalExecution::Batched {
-            inference_batch_size,
-            num_workers,
-        } => run_batched_games(
-            &[model],
-            device,
-            num_games,
-            inference_batch_size,
-            num_workers,
-            |g, worker| {
-                let search = MctsSearch::batched(config, worker, 0);
-                play_one(g, &search)
-            },
-        ),
-    };
+        let search = MctsSearch::batched(config, worker, 0);
+        let mut rng = thread_rng();
+        let outcome = play_vs_random(&search, starting_state, model_player, &mut rng)?;
+        Ok((model_player, outcome))
+    });
     let mut stats = EvalStats::default();
     for (model_player, outcome) in results {
         stats.record(outcome, model_player);
@@ -352,46 +288,29 @@ pub(super) fn eval_match<const W: usize, const H: usize>(
     config_b: SearchConfig<'_>,
     model_b: &PolicyValueNet,
     device: &Device,
-    exec: EvalExecution,
+    batch: BatchConfig,
     openings: &[BoardState<W, H>],
 ) -> MatchStats {
     assert!(!openings.is_empty(), "openings must not be empty");
-    let play_one = |g: usize,
-                    search_a: &MctsSearch<'_, W, H>,
-                    search_b: &MctsSearch<'_, W, H>|
-     -> Result<(Player, GameOutcome, usize), Stopped> {
-        let opening = &openings[g / 2];
-        let (model_a_player, white, black) = if g.is_multiple_of(2) {
-            (Player::White, search_a, search_b)
-        } else {
-            (Player::Black, search_b, search_a)
-        };
-        let (outcome, plies) = play_match_game(white, black, opening)?;
-        Ok((model_a_player, outcome, plies))
-    };
     let num_games = openings.len() * 2;
-    let results = match exec {
-        EvalExecution::Direct { num_workers } => run_parallel_games(num_games, num_workers, |g| {
-            let search_a = MctsSearch::direct(config_a, model_a, device);
-            let search_b = MctsSearch::direct(config_b, model_b, device);
-            play_one(g, &search_a, &search_b).expect("Direct evaluator cannot stop")
-        }),
-        EvalExecution::Batched {
-            inference_batch_size,
-            num_workers,
-        } => run_batched_games(
-            &[model_a, model_b],
-            device,
-            num_games,
-            inference_batch_size,
-            num_workers,
-            |g, worker| {
-                let search_a = MctsSearch::batched(config_a, worker, 0);
-                let search_b = MctsSearch::batched(config_b, worker, 1);
-                play_one(g, &search_a, &search_b)
-            },
-        ),
-    };
+    let results = run_batched_games(
+        &[model_a, model_b],
+        device,
+        num_games,
+        batch,
+        |g, worker| {
+            let opening = &openings[g / 2];
+            let search_a = MctsSearch::batched(config_a, worker, 0);
+            let search_b = MctsSearch::batched(config_b, worker, 1);
+            let (model_a_player, white, black) = if g.is_multiple_of(2) {
+                (Player::White, &search_a, &search_b)
+            } else {
+                (Player::Black, &search_b, &search_a)
+            };
+            let (outcome, plies) = play_match_game(white, black, opening)?;
+            Ok((model_a_player, outcome, plies))
+        },
+    );
     let mut stats = MatchStats::default();
     for (model_a_player, outcome, plies) in results {
         stats.record(outcome, model_a_player, plies);
@@ -501,39 +420,18 @@ pub fn play_match(config: MatchConfig) {
     );
 
     let seed = config.seed.unwrap_or_else(|| thread_rng().r#gen());
-    let exec = EvalExecution::for_device(
+    let batch = BatchConfig::resolve(config.inference_batch_size, config.num_workers);
+    info!(
+        "match device={}, seed={seed}, games={}, rollouts_a={}, rollouts_b={}, exploration={}, opening_plies={}, inference_batch_size={}, workers={}",
         config.device,
-        config.inference_batch_size,
-        config.num_workers,
+        config.num_games,
+        config.rollouts_a,
+        config.rollouts_b,
+        config.exploration_factor,
+        config.opening_plies,
+        batch.inference_batch_size,
+        batch.num_workers.get().min(config.num_games),
     );
-    match exec {
-        EvalExecution::Direct { num_workers } => info!(
-            "match device={}, seed={seed}, games={}, rollouts_a={}, rollouts_b={}, exploration={}, opening_plies={}, workers={}",
-            config.device,
-            config.num_games,
-            config.rollouts_a,
-            config.rollouts_b,
-            config.exploration_factor,
-            config.opening_plies,
-            num_workers
-                .map(|w| w.to_string())
-                .unwrap_or_else(|| "auto".to_string()),
-        ),
-        EvalExecution::Batched {
-            inference_batch_size,
-            num_workers,
-        } => info!(
-            "match device={}, seed={seed}, games={}, rollouts_a={}, rollouts_b={}, exploration={}, opening_plies={}, inference_batch_size={}, workers={}",
-            config.device,
-            config.num_games,
-            config.rollouts_a,
-            config.rollouts_b,
-            config.exploration_factor,
-            config.opening_plies,
-            inference_batch_size,
-            num_workers.get().min(config.num_games),
-        ),
-    }
 
     let starting_state = BoardState {
         board: presets::los_alamos(),
@@ -580,7 +478,7 @@ pub fn play_match(config: MatchConfig) {
         search_config_b,
         &model_b,
         &device,
-        exec,
+        batch,
         &openings,
     );
     let elapsed = timer.elapsed();
@@ -649,6 +547,26 @@ mod tests {
     use crate::piece::{Piece, Type};
     use std::collections::HashSet;
 
+    fn direct_eval_match<const W: usize, const H: usize>(
+        config_a: SearchConfig<'_>,
+        model_a: &PolicyValueNet,
+        config_b: SearchConfig<'_>,
+        model_b: &PolicyValueNet,
+        device: &Device,
+        openings: &[BoardState<W, H>],
+    ) -> MatchStats {
+        let search_a = MctsSearch::direct(config_a, model_a, device);
+        let search_b = MctsSearch::direct(config_b, model_b, device);
+        let mut stats = MatchStats::default();
+        for opening in openings {
+            let (outcome, plies) = play_match_game(&search_a, &search_b, opening).unwrap();
+            stats.record(outcome, Player::White, plies);
+            let (outcome, plies) = play_match_game(&search_b, &search_a, opening).unwrap();
+            stats.record(outcome, Player::Black, plies);
+        }
+        stats
+    }
+
     #[test]
     fn test_play_vs_random_forced_outcomes() {
         let mut rng = StdRng::seed_from_u64(101);
@@ -699,21 +617,14 @@ mod tests {
     #[test]
     fn test_eval_vs_random() {
         // White always wins on 1x2, so a balanced White/Black split yields equal wins and losses.
-        let white_win = BoardState {
-            board: BoardSquare::<1, 2>::with_pieces(&[
-                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
-                (Coord::new(0, 1), Piece::new(Player::Black, Type::King)),
-            ]),
-            player: Player::White,
-        };
-        let white_ts = TestSearch::<1, 2>::with_rollouts(4);
+        let white_ts = TestSearch::<1, 2>::with_options(tiny_nn_config(6, 0), 1.0, 4);
         assert_eq!(
             eval_vs_random(
                 white_ts.search_config(),
                 &white_ts.model,
                 &white_ts.device,
-                EvalExecution::Direct { num_workers: None },
-                &white_win,
+                BatchConfig::resolve(nz(2), Some(nz(4))),
+                &opposing_kings_state::<1, 2>(),
                 6,
             ),
             EvalStats {
@@ -723,15 +634,13 @@ mod tests {
             }
         );
 
-        let draw_ts = TestSearch::<1, 6>::with_rollouts(4);
+        let draw_ts = TestSearch::<1, 6>::with_options(tiny_nn_config(6, 0), 1.0, 4);
         assert_eq!(
             eval_vs_random(
                 draw_ts.search_config(),
                 &draw_ts.model,
                 &draw_ts.device,
-                EvalExecution::Direct {
-                    num_workers: Some(nz(2)),
-                },
+                BatchConfig::resolve(nz(2), Some(nz(2))),
                 &forced_cycle_state(),
                 4,
             ),
@@ -742,23 +651,16 @@ mod tests {
             }
         );
 
-        let choice_state = BoardState {
-            board: BoardSquare::<2, 2>::with_pieces(&[
-                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
-                (Coord::new(1, 1), Piece::new(Player::Black, Type::King)),
-            ]),
-            player: Player::White,
-        };
-        let choice_ts = TestSearch::<2, 2>::with_options(NNConfig::default(), 1.0, 50);
+        let choice_ts = TestSearch::<2, 2>::with_options(tiny_nn_config(6, 0), 1.0, 50);
         let stats = eval_vs_random(
             choice_ts.search_config(),
             &choice_ts.model,
             &choice_ts.device,
-            EvalExecution::Direct { num_workers: None },
-            &choice_state,
+            BatchConfig::resolve(nz(8), Some(nz(16))),
+            &opposing_kings_state::<2, 2>(),
             4,
         );
-        assert_eq!(stats.wins + stats.draws + stats.losses, 4);
+        assert_eq!(stats.games(), 4);
         assert!(stats.wins >= 2);
     }
 
@@ -833,7 +735,7 @@ mod tests {
                 ts_b.search_config(),
                 &ts_b.model,
                 &ts_a.device,
-                EvalExecution::Direct { num_workers: None },
+                BatchConfig::resolve(nz(2), Some(nz(4))),
                 &openings,
             );
             assert_eq!(
@@ -978,7 +880,7 @@ mod tests {
             search_config,
             &loaded_b,
             &device,
-            EvalExecution::Direct { num_workers: None },
+            BatchConfig::resolve(nz(2), Some(nz(4))),
             &openings,
         );
         assert_eq!(stats.games(), 4);
@@ -1174,29 +1076,26 @@ mod tests {
     }
 
     #[test]
-    fn test_eval_execution_for_device() {
+    fn test_batch_config_resolve() {
         assert_eq!(
-            EvalExecution::for_device(ComputeDevice::Cpu, nz(128), None),
-            EvalExecution::Direct { num_workers: None }
-        );
-        assert_eq!(
-            EvalExecution::for_device(ComputeDevice::Cpu, nz(64), Some(nz(4))),
-            EvalExecution::Direct {
-                num_workers: Some(nz(4)),
-            }
-        );
-        assert_eq!(
-            EvalExecution::for_device(ComputeDevice::Cuda(0), nz(128), None),
-            EvalExecution::Batched {
+            BatchConfig::resolve(nz(128), None),
+            BatchConfig {
                 inference_batch_size: nz(128),
                 num_workers: nz(256),
             }
         );
         assert_eq!(
-            EvalExecution::for_device(ComputeDevice::Cuda(2), nz(64), Some(nz(10))),
-            EvalExecution::Batched {
+            BatchConfig::resolve(nz(64), Some(nz(10))),
+            BatchConfig {
                 inference_batch_size: nz(64),
                 num_workers: nz(10),
+            }
+        );
+        assert_eq!(
+            BatchConfig::resolve(NonZeroUsize::MAX, None),
+            BatchConfig {
+                inference_batch_size: NonZeroUsize::MAX,
+                num_workers: NonZeroUsize::MAX,
             }
         );
     }
@@ -1225,8 +1124,7 @@ mod tests {
             &[&model_a, &model_b],
             &device,
             6,
-            nz(2),
-            nz(4),
+            BatchConfig::resolve(nz(2), Some(nz(4))),
             |g, worker| {
                 let search = MctsSearch::batched(search_config, worker, g % 2);
                 Ok((g, search.value_and_policy(&state)?.0))
@@ -1240,23 +1138,35 @@ mod tests {
         }
 
         // num_workers > num_games caps workers to num_games.
-        let capped = run_batched_games(&[&model_a], &device, 2, nz(8), nz(16), |g, worker| {
-            let search = MctsSearch::batched(search_config, worker, 0);
-            Ok((g, search.value_and_policy(&state)?.0))
-        });
+        let capped = run_batched_games(
+            &[&model_a],
+            &device,
+            2,
+            BatchConfig::resolve(nz(8), Some(nz(16))),
+            |g, worker| {
+                let search = MctsSearch::batched(search_config, worker, 0);
+                Ok((g, search.value_and_policy(&state)?.0))
+            },
+        );
         assert_eq!(capped.len(), 2);
 
         // Worker panic unblocks server and peer workers and propagates after joining.
         let started = std::time::Instant::now();
         let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_batched_games(&[&model_a], &device, 8, nz(4), nz(4), |g, worker| {
-                if g == 1 {
-                    panic!("simulated batched worker panic");
-                }
-                let search = MctsSearch::batched(search_config, worker, 0);
-                let mut visited = FxHashSet::default();
-                search.search_best_move(&state, &mut visited)
-            })
+            run_batched_games(
+                &[&model_a],
+                &device,
+                8,
+                BatchConfig::resolve(nz(4), Some(nz(4))),
+                |g, worker| {
+                    if g == 1 {
+                        panic!("simulated batched worker panic");
+                    }
+                    let search = MctsSearch::batched(search_config, worker, 0);
+                    let mut visited = FxHashSet::default();
+                    search.search_best_move(&state, &mut visited)
+                },
+            )
         }));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         let payload = panic_res.expect_err("expected worker panic to propagate");
@@ -1269,57 +1179,6 @@ mod tests {
             msg.contains("simulated batched worker panic"),
             "unexpected panic payload: {msg:?}"
         );
-    }
-
-    #[test]
-    fn test_eval_vs_random_batched() {
-        let device = Device::flex();
-        let cfg = tiny_nn_config(6, 0);
-
-        let moves_1x2 = all_possible_moves_idx(1, 2);
-        let model_1x2 = PolicyValueNet::new(1, 2, moves_1x2.len(), cfg, &device);
-        assert_eq!(
-            eval_vs_random(
-                SearchConfig {
-                    all_possible_moves_idx: &moves_1x2,
-                    exploration_factor: 1.0,
-                    num_rollouts_per_state: 4,
-                },
-                &model_1x2,
-                &device,
-                EvalExecution::Batched {
-                    inference_batch_size: nz(2),
-                    num_workers: nz(4),
-                },
-                &opposing_kings_state::<1, 2>(),
-                6,
-            ),
-            EvalStats {
-                wins: 3,
-                draws: 0,
-                losses: 3,
-            }
-        );
-
-        let moves_2x2 = all_possible_moves_idx(2, 2);
-        let model_2x2 = PolicyValueNet::new(2, 2, moves_2x2.len(), cfg, &device);
-        let stats = eval_vs_random(
-            SearchConfig {
-                all_possible_moves_idx: &moves_2x2,
-                exploration_factor: 1.0,
-                num_rollouts_per_state: 50,
-            },
-            &model_2x2,
-            &device,
-            EvalExecution::Batched {
-                inference_batch_size: nz(8),
-                num_workers: nz(16),
-            },
-            &opposing_kings_state::<2, 2>(),
-            4,
-        );
-        assert_eq!(stats.games(), 4);
-        assert!(stats.wins >= 2);
     }
 
     #[test]
@@ -1344,10 +1203,7 @@ mod tests {
             forced_config,
             &m1_b,
             &device,
-            EvalExecution::Batched {
-                inference_batch_size: nz(2),
-                num_workers: nz(4),
-            },
+            BatchConfig::resolve(nz(2), Some(nz(4))),
             &vec![opposing_kings_state::<1, 3>(); 3],
         );
         assert_eq!(
@@ -1389,21 +1245,15 @@ mod tests {
                 search_config,
                 &model_b,
                 &device,
-                EvalExecution::Batched {
-                    inference_batch_size: nz(1),
-                    num_workers: nz(1),
-                },
+                BatchConfig::resolve(nz(1), Some(nz(1))),
                 &openings,
             ),
-            eval_match(
+            direct_eval_match(
                 search_config,
                 &model_a,
                 search_config,
                 &model_b,
                 &device,
-                EvalExecution::Direct {
-                    num_workers: Some(nz(2)),
-                },
                 &openings,
             )
         );
@@ -1421,10 +1271,7 @@ mod tests {
             search_config,
             &model_b,
             &device,
-            EvalExecution::Batched {
-                inference_batch_size: nz(2),
-                num_workers: nz(4),
-            },
+            BatchConfig::resolve(nz(2), Some(nz(4))),
             &openings,
         );
         assert_eq!(stats.games(), 6);
@@ -1456,36 +1303,35 @@ mod tests {
             &mut StdRng::seed_from_u64(41),
         );
 
-        let search_a = MctsSearch::direct(config_a, &model, &device);
-        let search_b = MctsSearch::direct(config_b, &model, &device);
-        let mut expected = MatchStats::default();
-        for opening in &openings {
-            let (outcome, plies) = play_match_game(&search_a, &search_b, opening).unwrap();
-            expected.record(outcome, Player::White, plies);
-            let (outcome, plies) = play_match_game(&search_b, &search_a, opening).unwrap();
-            expected.record(outcome, Player::Black, plies);
-        }
+        let expected = direct_eval_match(config_a, &model, config_b, &model, &device, &openings);
+        let single_batch = BatchConfig::resolve(nz(1), Some(nz(1)));
+        let stats = eval_match(
+            config_a,
+            &model,
+            config_b,
+            &model,
+            &device,
+            single_batch,
+            &openings,
+        );
+        assert_eq!(stats, expected);
 
-        let direct_exec = EvalExecution::Direct {
-            num_workers: Some(nz(2)),
-        };
-        let batched_single_exec = EvalExecution::Batched {
-            inference_batch_size: nz(1),
-            num_workers: nz(1),
-        };
-        for exec in [direct_exec, batched_single_exec] {
-            let stats = eval_match(config_a, &model, config_b, &model, &device, exec, &openings);
-            assert_eq!(stats, expected);
-
-            let swapped = eval_match(config_b, &model, config_a, &model, &device, exec, &openings);
-            assert_eq!(stats.as_white.wins, swapped.as_black.losses);
-            assert_eq!(stats.as_white.losses, swapped.as_black.wins);
-            assert_eq!(stats.as_white.draws, swapped.as_black.draws);
-            assert_eq!(stats.as_black.wins, swapped.as_white.losses);
-            assert_eq!(stats.as_black.losses, swapped.as_white.wins);
-            assert_eq!(stats.as_black.draws, swapped.as_white.draws);
-            assert_eq!(stats.total_plies, swapped.total_plies);
-        }
+        let swapped = eval_match(
+            config_b,
+            &model,
+            config_a,
+            &model,
+            &device,
+            single_batch,
+            &openings,
+        );
+        assert_eq!(stats.as_white.wins, swapped.as_black.losses);
+        assert_eq!(stats.as_white.losses, swapped.as_black.wins);
+        assert_eq!(stats.as_white.draws, swapped.as_black.draws);
+        assert_eq!(stats.as_black.wins, swapped.as_white.losses);
+        assert_eq!(stats.as_black.losses, swapped.as_white.wins);
+        assert_eq!(stats.as_black.draws, swapped.as_white.draws);
+        assert_eq!(stats.total_plies, swapped.total_plies);
 
         let multi = eval_match(
             config_a,
@@ -1493,10 +1339,7 @@ mod tests {
             config_b,
             &model,
             &device,
-            EvalExecution::Batched {
-                inference_batch_size: nz(2),
-                num_workers: nz(4),
-            },
+            BatchConfig::resolve(nz(2), Some(nz(4))),
             &openings,
         );
         assert_eq!(multi.games(), 6);

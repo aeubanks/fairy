@@ -420,12 +420,12 @@ struct NnAiArgs {
     #[arg(
         long,
         default_value_t = nn_ai::DEFAULT_INFERENCE_BATCH_SIZE,
-        help = "Max batch size for GPU leaf inference"
+        help = "Max batch size for leaf inference"
     )]
     inference_batch_size: NonZeroUsize,
     #[arg(
         long,
-        help = "Number of concurrent self-play workers [default: CPU cores - 1 on cpu, 2*inference-batch-size on cuda]"
+        help = "Number of concurrent self-play workers [default: 2*inference-batch-size]"
     )]
     num_workers: Option<NonZeroUsize>,
     #[arg(
@@ -508,12 +508,12 @@ struct NnMatchArgs {
     #[arg(
         long,
         default_value_t = nn_ai::DEFAULT_INFERENCE_BATCH_SIZE,
-        help = "Max batch size for GPU leaf inference"
+        help = "Max batch size for leaf inference"
     )]
     inference_batch_size: NonZeroUsize,
     #[arg(
         long,
-        help = "Number of concurrent game workers [default: CPU cores on cpu, 2*inference-batch-size on cuda]"
+        help = "Number of concurrent game workers [default: 2*inference-batch-size]"
     )]
     num_workers: Option<NonZeroUsize>,
 }
