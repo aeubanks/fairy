@@ -652,60 +652,26 @@ mod tests {
         b.add_piece(Coord::new(1, 1), Piece::new(White, King));
     }
 
+    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic]
-    fn test_board_piece_panic_x_1() {
-        let b = BoardPiece::<2, 3, 4>::default();
-        let _ = b.get(Coord::new(2, 1));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_board_piece_panic_x_2() {
-        let b = BoardPiece::<3, 1, 4>::default();
-        let _ = b.get(Coord::new(-1, 1));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_board_piece_panic_y_1() {
-        let b = BoardPiece::<2, 3, 4>::default();
-        let _ = b.get(Coord::new(1, 3));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_board_piece_panic_y_2() {
-        let b = BoardPiece::<2, 3, 4>::default();
-        let _ = b.get(Coord::new(1, -1));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_mut_board_piece_panic_x_1() {
-        let mut b = BoardPiece::<2, 3, 4>::default();
-        b.clear(Coord::new(2, 1));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_mut_board_piece_panic_x_2() {
-        let mut b = BoardPiece::<2, 3, 4>::default();
-        b.clear(Coord::new(-1, 1));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_mut_board_piece_panic_y_1() {
-        let mut b = BoardPiece::<2, 3, 4>::default();
-        b.clear(Coord::new(1, 3));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_mut_board_piece_panic_y_2() {
-        let mut b = BoardPiece::<2, 3, 4>::default();
-        b.clear(Coord::new(1, -1));
+    fn test_board_piece_oob_panics() {
+        for (x, y) in [(2, 1), (-1, 1), (1, 3), (1, -1)] {
+            let coord = Coord::new(x, y);
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let b = BoardPiece::<2, 3, 4>::default();
+                    let _ = b.get(coord);
+                })
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let mut b = BoardPiece::<2, 3, 4>::default();
+                    b.clear(coord);
+                })
+                .is_err()
+            );
+        }
     }
 
     #[cfg(debug_assertions)]

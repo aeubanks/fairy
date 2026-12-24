@@ -1573,9 +1573,6 @@ mod tests {
             ),
             Coord::new(1, 3)
         );
-    }
-    #[test]
-    fn test_flip_move() {
         assert_eq!(
             flip_move::<4, 4>(
                 Move {
@@ -1923,44 +1920,18 @@ mod tests {
         }
     }
 
-    fn verify_all_three_piece_positions_forced_win(ty: Type) -> Tablebase<4, 4> {
-        let set = PieceSet::new(&[WK, BK, Piece::new(White, ty)]);
-
-        let tablebase = test_tablebase(std::slice::from_ref(&set));
-
-        for b in generate_all_boards::<4, 4>(&set) {
-            let wd = tablebase.result(White, &b);
-            let bd = tablebase.result(Black, &b);
-            assert!(wd.unwrap().1 % 2 == 1);
-            assert!(bd.is_none() || bd.unwrap().1 % 2 == 0);
+    #[test]
+    fn test_three_piece_forced_wins() {
+        for ty in [Queen, Rook, Empress, Cardinal, Amazon] {
+            let set = PieceSet::new(&[WK, BK, Piece::new(White, ty)]);
+            let tablebase = test_tablebase(std::slice::from_ref(&set));
+            for b in generate_all_boards::<4, 4>(&set) {
+                let wd = tablebase.result(White, &b);
+                let bd = tablebase.result(Black, &b);
+                assert!(wd.unwrap().1 % 2 == 1);
+                assert!(bd.is_none() || bd.unwrap().1 % 2 == 0);
+            }
         }
-
-        tablebase
-    }
-
-    #[test]
-    fn test_kqk() {
-        verify_all_three_piece_positions_forced_win(Queen);
-    }
-
-    #[test]
-    fn test_krk() {
-        verify_all_three_piece_positions_forced_win(Rook);
-    }
-
-    #[test]
-    fn test_kek() {
-        verify_all_three_piece_positions_forced_win(Empress);
-    }
-
-    #[test]
-    fn test_kck() {
-        verify_all_three_piece_positions_forced_win(Cardinal);
-    }
-
-    #[test]
-    fn test_kak() {
-        verify_all_three_piece_positions_forced_win(Amazon);
     }
 
     #[test]

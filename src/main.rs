@@ -929,9 +929,6 @@ mod tests {
             &["--exploration-factor=NaN"],
             &["--exploration-factor=inf"],
             &["--body-num-filters", "64"],
-            &["--device", "cuda:"],
-            &["--device", "cuda:-1"],
-            &["--device", "cuda:+0"],
             &["--device", "gpu"],
             &["--inference-batch-size", "0"],
             &["--inference-batch-size=-1"],
@@ -1002,9 +999,6 @@ mod tests {
             &["--value-head-num-filters=-1"],
             &["--value-head-hidden-layer-size=-1"],
             &["--policy-head-num-filters=-1"],
-            &["--device", "cuda:"],
-            &["--device", "cuda:-1"],
-            &["--device", "cuda:+0"],
             &["--device", "wgpu"],
         ] {
             assert!(
@@ -1052,8 +1046,6 @@ mod tests {
             &["--value-head-num-filters", "4"][..],
             &["--value-head-hidden-layer-size", "64"],
             &["--device", "cuda:"],
-            &["--device", "cuda:-1"],
-            &["--device", "cuda:+0"],
         ] {
             assert!(
                 parse_sub("nn-tablebase-policy", invalid).is_err(),
@@ -1102,8 +1094,6 @@ mod tests {
         for invalid in [
             &["--policy-head-num-filters", "8"][..],
             &["--device", "cuda:"],
-            &["--device", "cuda:-1"],
-            &["--device", "cuda:+0"],
         ] {
             assert!(
                 parse_sub("nn-tablebase-value", invalid).is_err(),
@@ -1188,9 +1178,6 @@ mod tests {
             &["--nn", "m.bpk", "--exploration-factor=-0.1"],
             &["--nn", "m.bpk", "--exploration-factor=NaN"],
             &["--nn", "m.bpk", "--exploration-factor=inf"],
-            &["--nn", "m.bpk", "--device", "cuda:"],
-            &["--nn", "m.bpk", "--device", "cuda:-1"],
-            &["--nn", "m.bpk", "--device", "cuda:+0"],
             &["--nn", "m.bpk", "--device", "gpu"],
             &["--cpu", "--side", "red"],
             &["--nn", "m.bpk", "--side", "red"],

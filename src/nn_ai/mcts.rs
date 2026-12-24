@@ -808,29 +808,17 @@ mod tests {
     }
 
     #[test]
-    fn test_get_examples_immediate_draw_repetition() {
+    fn test_get_examples_draw_repetition() {
         let state = forced_cycle_state();
-
-        let ts = TestSearch::<1, 6>::new();
-        let game = ts.search().get_examples(&state, ts.playout_cap()).unwrap();
-        assert_eq!(game.outcome, GameOutcome::Draw);
-        assert_eq!(game.plies, 4);
-        assert_eq!(game.examples.len(), 4);
-        for e in game.examples {
-            assert_eq!(e.reward, 0.0);
-        }
-    }
-
-    #[test]
-    fn test_get_examples_draw_repetition_beyond_rollout_depth() {
-        let state = forced_cycle_state();
-        let ts = TestSearch::<1, 6>::with_rollouts(3);
-        let game = ts.search().get_examples(&state, ts.playout_cap()).unwrap();
-        assert_eq!(game.outcome, GameOutcome::Draw);
-        assert_eq!(game.plies, 4);
-        assert_eq!(game.examples.len(), 4);
-        for e in game.examples {
-            assert_eq!(e.reward, 0.0);
+        for rollouts in [50, 3] {
+            let ts = TestSearch::<1, 6>::with_rollouts(rollouts);
+            let game = ts.search().get_examples(&state, ts.playout_cap()).unwrap();
+            assert_eq!(game.outcome, GameOutcome::Draw);
+            assert_eq!(game.plies, 4);
+            assert_eq!(game.examples.len(), 4);
+            for e in game.examples {
+                assert_eq!(e.reward, 0.0);
+            }
         }
     }
 

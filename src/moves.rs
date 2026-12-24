@@ -964,436 +964,164 @@ mod tests {
     }
     #[test]
     fn test_under_attack() {
-        {
-            let board = BoardSquare::<8, 8>::with_pieces(&[
-                (Coord::new(0, 0), Piece::new(White, Rook)),
-                (Coord::new(3, 0), Piece::new(White, Pawn)),
-                (Coord::new(0, 3), Piece::new(Black, Pawn)),
-                (Coord::new(7, 7), Piece::new(Black, Rook)),
-            ]);
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(6, 7), White),
-                Some(Coord::new(7, 7))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(5, 7), White),
-                Some(Coord::new(7, 7))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 0), White),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 0), White),
-                None
-            );
+        fn assert_attacks(
+            board: &BoardSquare<8, 8>,
+            defender: Player,
+            attacker: (i8, i8),
+            hits: &[(i8, i8)],
+            misses: &[(i8, i8)],
+        ) {
+            let expected = Some(Coord::new(attacker.0, attacker.1));
+            for &(x, y) in hits {
+                assert_eq!(
+                    under_attack_from_coord(board, Coord::new(x, y), defender),
+                    expected,
+                    "expected ({x}, {y}) under attack from {attacker:?} for {defender:?}"
+                );
+            }
+            for &(x, y) in misses {
+                assert_eq!(
+                    under_attack_from_coord(board, Coord::new(x, y), defender),
+                    None,
+                    "expected ({x}, {y}) not under attack for {defender:?}"
+                );
+            }
+        }
 
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 0), Black),
-                Some(Coord::new(0, 0))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 0), Black),
-                Some(Coord::new(0, 0))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(4, 0), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 1), Black),
-                Some(Coord::new(0, 0))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 2), Black),
-                Some(Coord::new(0, 0))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 3), Black),
-                Some(Coord::new(0, 0))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 4), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(6, 7), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(7, 7), Black),
-                None
-            );
-        }
-        {
-            let board =
-                BoardSquare::<8, 8>::with_pieces(&[(Coord::new(1, 1), Piece::new(White, Bishop))]);
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 0), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 2), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(3, 3), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 2), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 0), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 0), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 1), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 2), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 1), Black),
-                None
-            );
-        }
-        {
+        let rooks_and_pawns = BoardSquare::<8, 8>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(White, Rook)),
+            (Coord::new(3, 0), Piece::new(White, Pawn)),
+            (Coord::new(0, 3), Piece::new(Black, Pawn)),
+            (Coord::new(7, 7), Piece::new(Black, Rook)),
+        ]);
+        assert_attacks(
+            &rooks_and_pawns,
+            White,
+            (7, 7),
+            &[(6, 7), (5, 7)],
+            &[(1, 0), (0, 0)],
+        );
+        assert_attacks(
+            &rooks_and_pawns,
+            Black,
+            (0, 0),
+            &[(1, 0), (2, 0), (0, 1), (0, 2), (0, 3)],
+            &[(4, 0), (0, 4), (6, 7), (7, 7)],
+        );
+
+        fn assert_single_piece_attacks(
+            pos: (i8, i8),
+            ty: Type,
+            hits: &[(i8, i8)],
+            misses: &[(i8, i8)],
+        ) {
             let board = BoardSquare::<8, 8>::with_pieces(&[(
-                Coord::new(3, 3),
-                Piece::new(White, Cardinal),
+                Coord::new(pos.0, pos.1),
+                Piece::new(White, ty),
             )]);
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 2), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 4), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 1), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 5), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(4, 1), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(4, 5), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(5, 2), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(5, 4), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 2), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 1), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 4), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(4, 2), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(4, 4), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 3), Black),
-                None
-            );
+            assert_attacks(&board, Black, pos, hits, misses);
         }
-        {
-            let board =
-                BoardSquare::<8, 8>::with_pieces(&[(Coord::new(3, 3), Piece::new(White, Empress))]);
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 2), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 4), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 1), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 5), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(4, 1), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(4, 5), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(5, 2), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(5, 4), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(3, 4), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(3, 5), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 3), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(4, 3), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(3, 2), Black),
-                Some(Coord::new(3, 3))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 2), Black),
-                None
-            );
-        }
-        {
-            let board =
-                BoardSquare::<8, 8>::with_pieces(&[(Coord::new(1, 1), Piece::new(White, Queen))]);
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 0), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 2), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(3, 3), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 2), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 0), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 0), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 1), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 2), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 3), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 1), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 3), Black),
-                None
-            );
-        }
-        {
-            let board =
-                BoardSquare::<8, 8>::with_pieces(&[(Coord::new(1, 1), Piece::new(White, King))]);
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 0), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 2), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(3, 3), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 2), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 0), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 0), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 1), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 2), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 3), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 1), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 3), Black),
-                None
-            );
-        }
-        {
-            let board =
-                BoardSquare::<8, 8>::with_pieces(&[(Coord::new(1, 1), Piece::new(White, Knight))]);
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 3), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 3), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(3, 5), Black),
-                None
-            );
-        }
-        {
-            let board =
-                BoardSquare::<8, 8>::with_pieces(&[(Coord::new(1, 1), Piece::new(White, Ferz))]);
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 0), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 0), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 1), Black),
-                None
-            );
-        }
-        {
-            let board =
-                BoardSquare::<8, 8>::with_pieces(&[(Coord::new(1, 1), Piece::new(White, Wazir))]);
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 0), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 1), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 0), Black),
-                None
-            );
-        }
-        {
-            let board = BoardSquare::<8, 8>::with_pieces(&[
-                (Coord::new(1, 1), Piece::new(White, Pawn)),
-                (Coord::new(6, 6), Piece::new(Black, Pawn)),
-            ]);
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(5, 5), White),
-                Some(Coord::new(6, 6))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(7, 5), White),
-                Some(Coord::new(6, 6))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(6, 5), White),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(6, 4), White),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(5, 7), White),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(6, 7), White),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(7, 7), White),
-                None
-            );
 
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 2), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 2), Black),
-                Some(Coord::new(1, 1))
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 2), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 3), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(0, 0), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(1, 0), Black),
-                None
-            );
-            assert_eq!(
-                under_attack_from_coord(&board, Coord::new(2, 0), Black),
-                None
-            );
-        }
+        assert_single_piece_attacks(
+            (1, 1),
+            Bishop,
+            &[(0, 0), (2, 2), (3, 3), (0, 2), (2, 0)],
+            &[(1, 0), (0, 1), (1, 2), (2, 1)],
+        );
+        assert_single_piece_attacks(
+            (3, 3),
+            Cardinal,
+            &[
+                (1, 2),
+                (1, 4),
+                (2, 1),
+                (2, 5),
+                (4, 1),
+                (4, 5),
+                (5, 2),
+                (5, 4),
+                (2, 2),
+                (1, 1),
+                (2, 4),
+                (4, 2),
+                (4, 4),
+            ],
+            &[(2, 3)],
+        );
+        assert_single_piece_attacks(
+            (3, 3),
+            Empress,
+            &[
+                (1, 2),
+                (1, 4),
+                (2, 1),
+                (2, 5),
+                (4, 1),
+                (4, 5),
+                (5, 2),
+                (5, 4),
+                (3, 4),
+                (3, 5),
+                (2, 3),
+                (4, 3),
+                (3, 2),
+            ],
+            &[(2, 2)],
+        );
+        assert_single_piece_attacks(
+            (1, 1),
+            Queen,
+            &[
+                (0, 0),
+                (2, 2),
+                (3, 3),
+                (0, 2),
+                (2, 0),
+                (1, 0),
+                (0, 1),
+                (1, 2),
+                (1, 3),
+                (2, 1),
+            ],
+            &[(2, 3)],
+        );
+        assert_single_piece_attacks(
+            (1, 1),
+            King,
+            &[
+                (0, 0),
+                (2, 2),
+                (0, 2),
+                (2, 0),
+                (1, 0),
+                (0, 1),
+                (1, 2),
+                (2, 1),
+            ],
+            &[(3, 3), (1, 3), (2, 3)],
+        );
+        assert_single_piece_attacks((1, 1), Knight, &[(0, 3), (2, 3)], &[(3, 5)]);
+        assert_single_piece_attacks((1, 1), Ferz, &[(0, 0), (2, 0)], &[(2, 1)]);
+        assert_single_piece_attacks((1, 1), Wazir, &[(1, 0), (2, 1)], &[(2, 0)]);
+
+        let pawns = BoardSquare::<8, 8>::with_pieces(&[
+            (Coord::new(1, 1), Piece::new(White, Pawn)),
+            (Coord::new(6, 6), Piece::new(Black, Pawn)),
+        ]);
+        assert_attacks(
+            &pawns,
+            White,
+            (6, 6),
+            &[(5, 5), (7, 5)],
+            &[(6, 5), (6, 4), (5, 7), (6, 7), (7, 7)],
+        );
+        assert_attacks(
+            &pawns,
+            Black,
+            (1, 1),
+            &[(0, 2), (2, 2)],
+            &[(1, 2), (1, 3), (0, 0), (1, 0), (2, 0)],
+        );
     }
     #[test]
     fn test_add_moves_for_piece_to_end_at_board_no_captures() {
