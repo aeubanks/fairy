@@ -11,11 +11,16 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::str::FromStr;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputeDevice {
-    #[default]
     Cpu,
     Cuda(usize),
+}
+
+impl Default for ComputeDevice {
+    fn default() -> Self {
+        Self::Cuda(0)
+    }
 }
 
 impl ComputeDevice {
@@ -994,7 +999,7 @@ mod tests {
 
     #[test]
     fn test_compute_device_parse_and_display() {
-        assert_eq!(ComputeDevice::default(), ComputeDevice::Cpu);
+        assert_eq!(ComputeDevice::default(), ComputeDevice::Cuda(0));
 
         for (raw, expected) in [
             ("cpu", ComputeDevice::Cpu),

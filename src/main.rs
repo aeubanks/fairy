@@ -430,7 +430,7 @@ struct NnAiArgs {
     num_workers: Option<NonZeroUsize>,
     #[arg(
         long,
-        default_value_t = ComputeDevice::Cpu,
+        default_value_t = ComputeDevice::default(),
         help = "Compute device (cpu, flex, cuda, cuda:<N>)"
     )]
     device: ComputeDevice,
@@ -501,7 +501,7 @@ struct NnMatchArgs {
     seed: Option<u64>,
     #[arg(
         long,
-        default_value_t = ComputeDevice::Cpu,
+        default_value_t = ComputeDevice::default(),
         help = "Compute device (cpu, flex, cuda, cuda:<N>)"
     )]
     device: ComputeDevice,
@@ -570,7 +570,7 @@ struct PlayArgs {
         long,
         requires = "nn",
         conflicts_with = "cpu",
-        help = "Compute device for NN inference (cpu, flex, cuda, cuda:<N>) [default: cpu]"
+        help = "Compute device for NN inference (cpu, flex, cuda, cuda:<N>) [default: cuda:0]"
     )]
     device: Option<ComputeDevice>,
 }
@@ -626,7 +626,7 @@ enum Command {
     NnTablebasePolicy {
         #[arg(
             long,
-            default_value_t = ComputeDevice::Cpu,
+            default_value_t = ComputeDevice::default(),
             help = "Compute device (cpu, flex, cuda, cuda:<N>)"
         )]
         device: ComputeDevice,
@@ -638,7 +638,7 @@ enum Command {
     NnTablebaseValue {
         #[arg(
             long,
-            default_value_t = ComputeDevice::Cpu,
+            default_value_t = ComputeDevice::default(),
             help = "Compute device (cpu, flex, cuda, cuda:<N>)"
         )]
         device: ComputeDevice,
@@ -732,7 +732,11 @@ mod tests {
             nn_ai::DEFAULT_INFERENCE_BATCH_SIZE
         );
         assert_eq!(defaults.num_workers, None);
-        assert_eq!(defaults.device, ComputeDevice::Cpu);
+        assert_eq!(defaults.device, ComputeDevice::Cuda(0));
+        assert_eq!(
+            parse_config(&["--device", "cpu"]).unwrap().device,
+            ComputeDevice::Cpu
+        );
 
         let custom = parse_config(&[
             "--num-rollouts-per-state",
@@ -845,7 +849,7 @@ mod tests {
         assert_eq!(defaults.exploration_factor, 1.0);
         assert_eq!(defaults.opening_plies, 4);
         assert_eq!(defaults.seed, None);
-        assert_eq!(defaults.device, ComputeDevice::Cpu);
+        assert_eq!(defaults.device, ComputeDevice::Cuda(0));
         assert_eq!(
             defaults.inference_batch_size,
             nn_ai::DEFAULT_INFERENCE_BATCH_SIZE
@@ -946,12 +950,12 @@ mod tests {
             Cli::try_parse_from(["fairy", sub].into_iter().chain(extra.iter().copied()))
         };
 
-        // nn-ai: omitted flags stay None and device defaults to cpu.
+        // nn-ai: omitted flags stay None and device defaults to cuda:0.
         let Command::NnAi(args) = parse_sub("nn-ai", &[]).unwrap().command else {
             panic!("expected NnAi command");
         };
         assert_eq!(args.nn.to_overrides(), NNConfigOverrides::default());
-        assert_eq!(args.device, ComputeDevice::Cpu);
+        assert_eq!(args.device, ComputeDevice::Cuda(0));
 
         // nn-ai: custom flags including --body-num-res-blocks 0 and --device.
         let Command::NnAi(args) = parse_sub(
@@ -1007,13 +1011,13 @@ mod tests {
             );
         }
 
-        // nn-tablebase-policy: defaults device to cpu, accepts body + policy + device, rejects value-head.
+        // nn-tablebase-policy: defaults device to cuda:0, accepts body + policy + device, rejects value-head.
         let Command::NnTablebasePolicy { device, .. } =
             parse_sub("nn-tablebase-policy", &[]).unwrap().command
         else {
             panic!("expected NnTablebasePolicy command");
         };
-        assert_eq!(device, ComputeDevice::Cpu);
+        assert_eq!(device, ComputeDevice::Cuda(0));
 
         let Command::NnTablebasePolicy {
             device,
@@ -1053,13 +1057,13 @@ mod tests {
             );
         }
 
-        // nn-tablebase-value: defaults device to cpu, accepts body + value + device, rejects policy-head.
+        // nn-tablebase-value: defaults device to cuda:0, accepts body + value + device, rejects policy-head.
         let Command::NnTablebaseValue { device, .. } =
             parse_sub("nn-tablebase-value", &[]).unwrap().command
         else {
             panic!("expected NnTablebaseValue command");
         };
-        assert_eq!(device, ComputeDevice::Cpu);
+        assert_eq!(device, ComputeDevice::Cuda(0));
 
         let Command::NnTablebaseValue {
             device,
@@ -1327,6 +1331,7 @@ mod tests {
             std::env::temp_dir().join(format!("fairy_play_missing_{}.bpk", std::process::id()));
         let err = PlayArgs {
             nn: Some(missing),
+            device: Some(ComputeDevice::Cpu),
             ..PlayArgs::default()
         }
         .into_opponent();
