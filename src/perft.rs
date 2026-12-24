@@ -181,18 +181,17 @@ mod tests {
                 for x in 0..8 {
                     let coord = Coord::new(x, y);
                     assert_eq!(board.get(coord), classical.get(coord));
-
-                    assert_eq!(
-                        board.castling_rights,
-                        [
-                            Some(Coord::new(0, 0)),
-                            Some(Coord::new(7, 0)),
-                            Some(Coord::new(0, 7)),
-                            Some(Coord::new(7, 7))
-                        ]
-                    );
                 }
             }
+            assert_eq!(
+                board.castling_rights,
+                [
+                    Some(Coord::new(0, 0)),
+                    Some(Coord::new(7, 0)),
+                    Some(Coord::new(0, 7)),
+                    Some(Coord::new(7, 7))
+                ]
+            );
             assert_eq!(player, White);
             assert!(board.last_pawn_double_move.is_none());
         }

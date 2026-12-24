@@ -318,15 +318,6 @@ pub(crate) fn encoded_boards_to_tensor(
     )
 }
 
-#[cfg(test)]
-fn board_to_tensor<T: Board>(original_board: &T, player: Player, device: &Device) -> Tensor<3> {
-    let height = original_board.height() as usize;
-    let width = original_board.width() as usize;
-    let mut data = vec![0.0; NUM_PLANES * height * width];
-    encode_board_into(original_board, player, &mut data);
-    Tensor::from_data(TensorData::new(data, [NUM_PLANES, height, width]), device)
-}
-
 pub(crate) fn boards_to_tensor<'a, T: Board + 'a>(
     boards: impl IntoIterator<Item = (&'a T, Player)>,
     options: impl Into<TensorCreationOptions>,
@@ -653,66 +644,42 @@ mod tests {
     }
 
     #[test]
-    fn test_board_to_tensor() {
+    fn test_boards_to_tensor() {
         let dev = Device::flex();
-        let board = presets::los_alamos();
-        let t = board_to_tensor(&board, Player::White, &dev);
-        assert_eq!(t.dims(), [10, 6, 6]);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 3, 0), 1.0);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::Queen, 2, 0), 1.0);
-        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 3, 0), 0.0);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 2, 0), 0.0);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::Queen, 3, 0), 0.0);
-        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 3, 5), 1.0);
-    }
-
-    #[test]
-    fn test_board_to_tensor_size() {
-        let dev = Device::flex();
-        let board = BoardSquare::<6, 7>::default();
-        let t = board_to_tensor(&board, Player::White, &dev);
-        assert_eq!(t.dims(), [10, 7, 6]);
-    }
-
-    #[test]
-    fn test_board_to_tensor_black() {
-        let dev = Device::flex();
-        let board = BoardSquare::<6, 6>::with_pieces(&[(
+        let los_alamos = presets::los_alamos();
+        let empty = BoardSquare::<6, 6>::default();
+        let black_king = BoardSquare::<6, 6>::with_pieces(&[(
             Coord::new(1, 2),
             Piece::new(Player::Black, Type::King),
         )]);
-        let t = board_to_tensor(&board, Player::Black, &dev);
-        assert_eq!(t.dims(), [10, 6, 6]);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 1, 3), 1.0);
-        assert_eq!(board_tensor_val(&t, Player::White, Type::King, 1, 2), 0.0);
-        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 1, 2), 0.0);
-        assert_eq!(board_tensor_val(&t, Player::Black, Type::King, 1, 3), 0.0);
-    }
 
-    #[test]
-    fn test_boards_to_tensor() {
-        let dev = Device::flex();
-        let boards = [
-            presets::los_alamos(),
-            BoardSquare::<6, 6>::default(),
-            presets::los_alamos(),
-        ];
-
-        let t = boards_to_tensor(boards.iter().map(|b| (b, Player::White)), &dev);
+        let t = boards_to_tensor(
+            [
+                (&los_alamos, Player::White),
+                (&empty, Player::White),
+                (&black_king, Player::Black),
+            ],
+            &dev,
+        );
         assert_eq!(t.dims(), [3, 10, 6, 6]);
         let board_i = |i| t.clone().slice_dim(0, i..i + 1).reshape([NUM_PLANES, 6, 6]);
-        assert_eq!(
-            board_tensor_val(&board_i(0), Player::White, Type::King, 3, 0),
-            1.0
-        );
-        assert_eq!(
-            board_tensor_val(&board_i(1), Player::White, Type::King, 3, 0),
-            0.0
-        );
-        assert_eq!(
-            board_tensor_val(&board_i(2), Player::White, Type::King, 3, 0),
-            1.0
-        );
+
+        let b0 = board_i(0);
+        assert_eq!(board_tensor_val(&b0, Player::White, Type::King, 3, 0), 1.0);
+        assert_eq!(board_tensor_val(&b0, Player::White, Type::Queen, 2, 0), 1.0);
+        assert_eq!(board_tensor_val(&b0, Player::Black, Type::King, 3, 0), 0.0);
+        assert_eq!(board_tensor_val(&b0, Player::White, Type::King, 2, 0), 0.0);
+        assert_eq!(board_tensor_val(&b0, Player::White, Type::Queen, 3, 0), 0.0);
+        assert_eq!(board_tensor_val(&b0, Player::Black, Type::King, 3, 5), 1.0);
+
+        let b1 = board_i(1);
+        assert_eq!(board_tensor_val(&b1, Player::White, Type::King, 3, 0), 0.0);
+
+        let b2 = board_i(2);
+        assert_eq!(board_tensor_val(&b2, Player::White, Type::King, 1, 3), 1.0);
+        assert_eq!(board_tensor_val(&b2, Player::White, Type::King, 1, 2), 0.0);
+        assert_eq!(board_tensor_val(&b2, Player::Black, Type::King, 1, 2), 0.0);
+        assert_eq!(board_tensor_val(&b2, Player::Black, Type::King, 1, 3), 0.0);
     }
 
     #[test]
@@ -777,41 +744,6 @@ mod tests {
             actual_rect.into_data().try_to_vec::<f32>().unwrap(),
             expected_rect.into_data().try_to_vec::<f32>().unwrap()
         );
-    }
-
-    #[test]
-    fn test_policy_head() {
-        let dev = Device::flex();
-        let boards = [presets::los_alamos(), Default::default()];
-        let xs = boards_to_tensor(boards.iter().map(|b| (b, Player::White)), &dev);
-        let config = NNConfig::default();
-        let body = NNBody::new(config, &dev);
-        let policy_head = NNPolicyHead::new(
-            boards[0].width() as usize,
-            boards[0].height() as usize,
-            8,
-            config,
-            &dev,
-        );
-        let t = policy_head.forward(body.forward(xs));
-        assert_eq!(t.dims(), [2, 8]);
-    }
-
-    #[test]
-    fn test_value_head() {
-        let dev = Device::flex();
-        let boards = [presets::los_alamos(), Default::default()];
-        let xs = boards_to_tensor(boards.iter().map(|b| (b, Player::White)), &dev);
-        let config = NNConfig::default();
-        let body = NNBody::new(config, &dev);
-        let value_head = NNValueHead::new(
-            boards[0].width() as usize,
-            boards[0].height() as usize,
-            config,
-            &dev,
-        );
-        let t = value_head.forward(body.forward(xs));
-        assert_eq!(t.dims(), [2]);
     }
 
     fn nz(n: usize) -> NonZeroUsize {

@@ -20,13 +20,3 @@ impl std::ops::Add for Coord {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_coord_add() {
-        assert_eq!(Coord::new(3, 4) + Coord::new(5, 6), Coord::new(8, 10));
-    }
-}

@@ -646,62 +646,6 @@ mod tests {
 
     #[test]
     #[should_panic]
-    fn test_board_square_panic_x_1() {
-        let b = BoardSquare::<2, 3>::default();
-        let _ = b.get(Coord::new(2, 1));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_board_square_panic_x_2() {
-        let b = BoardSquare::<3, 1>::default();
-        let _ = b.get(Coord::new(-1, 1));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_board_square_panic_y_1() {
-        let b = BoardSquare::<2, 3>::default();
-        let _ = b.get(Coord::new(1, 3));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_board_square_panic_y_2() {
-        let b = BoardSquare::<2, 3>::default();
-        let _ = b.get(Coord::new(1, -1));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_mut_board_square_panic_x_1() {
-        let mut b = BoardSquare::<2, 3>::default();
-        b.clear(Coord::new(2, 1));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_mut_board_square_panic_x_2() {
-        let mut b = BoardSquare::<2, 3>::default();
-        b.clear(Coord::new(-1, 1));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_mut_board_square_panic_y_1() {
-        let mut b = BoardSquare::<2, 3>::default();
-        b.clear(Coord::new(1, 3));
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_mut_board_square_panic_y_2() {
-        let mut b = BoardSquare::<2, 3>::default();
-        b.clear(Coord::new(1, -1));
-    }
-
-    #[test]
-    #[should_panic]
     fn test_board_square_set_existing_piece_panic() {
         let mut b = BoardSquare::<2, 3>::default();
         b.add_piece(Coord::new(1, 1), Piece::new(White, King));

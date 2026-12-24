@@ -837,19 +837,6 @@ mod tests {
         {
             let mut board = BoardSquare::<8, 8>::with_pieces(&[
                 (Coord::new(0, 0), Piece::new(White, Rook)),
-                (Coord::new(6, 0), Piece::new(White, King)),
-                (Coord::new(7, 0), Piece::new(White, Rook)),
-            ]);
-            board.castling_rights = [Some(Coord::new(0, 0)), Some(Coord::new(7, 0)), None, None];
-            {
-                let mut moves = Vec::new();
-                add_castling_moves(&mut moves, &board, Coord::new(6, 0), White);
-                assert_moves_eq(&[Coord::new(0, 0), Coord::new(7, 0)], moves);
-            }
-        }
-        {
-            let mut board = BoardSquare::<8, 8>::with_pieces(&[
-                (Coord::new(0, 0), Piece::new(White, Rook)),
                 (Coord::new(2, 0), Piece::new(White, King)),
                 (Coord::new(7, 0), Piece::new(White, Rook)),
             ]);

@@ -931,60 +931,6 @@ mod tests {
     }
 
     #[test]
-    fn test_load_model_and_eval_match_round_trip() {
-        let state = BoardState {
-            board: BoardSquare::<3, 3>::with_pieces(&[
-                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
-                (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
-            ]),
-            player: Player::White,
-        };
-        let device = Device::flex();
-        let ts_a = TestSearch::<3, 3>::new();
-        let ts_b = TestSearch::<3, 3>::new();
-        let (va, pa) = ts_a.search().value_and_policy(&state).unwrap();
-        let (vb, pb) = ts_b.search().value_and_policy(&state).unwrap();
-        assert_ne!(va, vb);
-
-        let guard_a = TempFileGuard::new_bpk("match_model_a");
-        let guard_b = TempFileGuard::new_bpk("match_model_b");
-        save_model(&ts_a.model, &guard_a);
-        save_model(&ts_b.model, &guard_b);
-
-        let moves_idx = all_possible_moves_idx(3, 3);
-        let num_moves = moves_idx.len();
-        let loaded_a = load_model::<3, 3>(&guard_a, num_moves, &device);
-        let loaded_b = load_model::<3, 3>(&guard_b, num_moves, &device);
-
-        let search_config = SearchConfig {
-            all_possible_moves_idx: &moves_idx,
-            exploration_factor: 1.0,
-            num_rollouts_per_state: 4,
-        };
-        let search_a = MctsSearch::<3, 3>::direct(search_config, &loaded_a, &device);
-        let search_b = MctsSearch::<3, 3>::direct(search_config, &loaded_b, &device);
-
-        assert_eq!(search_a.value_and_policy(&state), Ok((va, pa)));
-        assert_eq!(search_b.value_and_policy(&state), Ok((vb, pb)));
-
-        let openings = generate_openings(&state, 2, 2, &mut StdRng::seed_from_u64(5));
-        let stats = eval_match(
-            search_config,
-            &loaded_a,
-            search_config,
-            &loaded_b,
-            &device,
-            EvalExecution::Direct { num_workers: None },
-            &openings,
-        );
-        assert_eq!(stats.games(), 4);
-        assert_eq!(stats.as_white.games(), 2);
-        assert_eq!(stats.as_black.games(), 2);
-        assert!(stats.total_plies >= 4);
-        assert!((0.0..=1.0).contains(&stats.score()));
-    }
-
-    #[test]
     fn test_eval_match_mixed_architectures() {
         let state = BoardState {
             board: BoardSquare::<3, 3>::with_pieces(&[

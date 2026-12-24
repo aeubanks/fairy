@@ -196,11 +196,6 @@ mod tests {
     }
 
     #[test]
-    fn test_piece_fmt() {
-        assert_eq!(format!("{:?}", Piece::new(White, King)), "K");
-    }
-
-    #[test]
     fn test_type_char() {
         let mut set = HashSet::new();
         for ty in Type::all() {

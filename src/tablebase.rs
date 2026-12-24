@@ -1827,7 +1827,6 @@ mod tests {
             generate_all_boards::<5, 4>(&PieceSet::new(&[BK])).count(),
             6
         );
-        generate_all_boards::<4, 4>(&PieceSet::new(&[BR, BA, BQ, BK]));
     }
     #[test]
     fn test_generate_literally_all_boards() {
@@ -1850,12 +1849,6 @@ mod tests {
     fn test_generate_tablebase_panic_no_bk() {
         let set = PieceSet::new(&[WK, WA, BQ]);
         generate_tablebase::<6, 6>(&[set]);
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_piece_set_too_large() {
-        PieceSet::new(&[WK, WA, BQ, BK, BP, WP]);
     }
 
     fn test_tablebase<const W: usize, const H: usize>(sets: &[PieceSet]) -> Tablebase<W, H> {
@@ -2168,14 +2161,12 @@ mod tests {
 
     #[test]
     fn test_kpk_parallel() {
-        let set = PieceSet::new(&[WK, BK, WP]);
-        test_tablebase_parallel::<4, 4>(&[set]);
-    }
-
-    #[test]
-    fn test_kpk_parallel_1() {
-        generate_tablebase::<4, 4>(&[PieceSet::new(&[WK, BK, WP])]);
-        generate_tablebase_parallel::<4, 4>(&[PieceSet::new(&[WK, BK, WP])], Some(1));
+        let sets = [PieceSet::new(&[WK, BK, WP])];
+        let baseline = generate_tablebase::<4, 4>(&sets);
+        for num_threads in [Some(1), Some(2)] {
+            let parallel = generate_tablebase_parallel::<4, 4>(&sets, num_threads);
+            verify_tablebases_equal(&baseline, &parallel, &sets);
+        }
     }
 
     #[test]

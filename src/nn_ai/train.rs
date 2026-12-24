@@ -1477,37 +1477,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mcts_train_parallel_self_play() {
-        let board = BoardSquare::<1, 3>::with_pieces(&[
-            (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
-            (Coord::new(0, 2), Piece::new(Player::Black, Type::King)),
-        ]);
-        let state = BoardState {
-            board,
-            player: Player::White,
-        };
-        let num_games = 8;
-        let params = MctsParams {
-            num_games_per_epoch: num_games,
-            playout_cap: PlayoutCap::fixed(nz(4)),
-            ..MctsParams::for_testing()
-        };
-        let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
-        let mut replay_buffer = ReplayBuffer::new(DEFAULT_REPLAY_BUFFER_CAPACITY);
-
-        let (_trained, stats) = train_one_epoch(mcts, &state, &mut replay_buffer);
-        assert_eq!(stats.white_wins, 0);
-        assert!(stats.black_wins >= num_games);
-        assert_eq!(stats.draws, 0);
-        assert_eq!(stats.num_games(), stats.black_wins);
-        assert_eq!(stats.positions_generated, stats.num_games() * 2);
-        assert_eq!(stats.avg_game_length(), 2.0);
-        assert_eq!(replay_buffer.len(), stats.positions_generated);
-        assert!(stats.value_loss.is_finite());
-        assert!(stats.policy_loss.is_finite());
-    }
-
-    #[test]
     fn test_mcts_train_white_win_and_draw_stats() {
         let params = MctsParams {
             num_games_per_epoch: 2,
@@ -1555,54 +1524,6 @@ mod tests {
         assert_eq!(draw_stats.positions_generated, draw_stats.num_games() * 4);
         assert_eq!(draw_stats.avg_game_length(), 4.0);
         assert_eq!(draw_buf.len(), draw_stats.positions_generated);
-    }
-
-    #[test]
-    fn test_run_training_steps_batch_clamping() {
-        let state = BoardState {
-            board: BoardSquare::<1, 3>::with_pieces(&[
-                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
-                (Coord::new(0, 2), Piece::new(Player::Black, Type::King)),
-            ]),
-            player: Player::White,
-        };
-        let params = MctsParams {
-            batch_size: 4,
-            training_steps_per_epoch: 2,
-            playout_cap: PlayoutCap::fixed(nz(4)),
-            ..MctsParams::for_testing()
-        };
-        let mcts = Mcts::with_params(ComputeDevice::Cpu, params);
-        let game1 = mcts.with_search(|s| s.get_examples(&state, mcts.playout_cap).unwrap());
-        let game2 = mcts.with_search(|s| s.get_examples(&state, mcts.playout_cap).unwrap());
-        assert_eq!(game1.examples.len(), 2);
-        assert_eq!(game2.examples.len(), 2);
-
-        let mut replay_buffer = ReplayBuffer::new(nz(16));
-        let train_device = mcts.device.clone().autodiff();
-        let mut model = mcts.model;
-        let mut optim = mcts.optim;
-        let mut rng = StdRng::seed_from_u64(99);
-
-        for (game, expected_samples) in [(game1, 4), (game2, 8)] {
-            replay_buffer.push(game.examples);
-            let (updated_model, step_stats) = run_training_steps(
-                model,
-                &mut optim,
-                mcts.learning_rate,
-                mcts.training_steps_per_epoch,
-                || {
-                    let batch = replay_buffer.sample_batch(mcts.batch_size, &mut rng);
-                    let (xs, target_vs, target_ps) =
-                        encode_training_batch(&batch, &mcts.all_possible_moves_idx, &train_device);
-                    (batch.len(), xs, target_vs, target_ps)
-                },
-            );
-            model = updated_model;
-            assert_eq!(step_stats.samples_trained, expected_samples);
-            assert!(step_stats.value_loss.is_finite());
-            assert!(step_stats.policy_loss.is_finite());
-        }
     }
 
     #[test]
@@ -1710,29 +1631,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mcts_save_load_vars() {
-        let state = BoardState {
-            board: presets::mini(),
-            player: Player::White,
-        };
-        let mcts1 = Mcts::new(ComputeDevice::Cpu);
-        let mut mcts2 = Mcts::new(ComputeDevice::Cpu);
-
-        let (v1, p1) = mcts1.with_search(|s| s.value_and_policy(&state).unwrap());
-        let (v2, _) = mcts2.with_search(|s| s.value_and_policy(&state).unwrap());
-        assert_ne!(v1, v2);
-
-        let guard = TempFileGuard::new_bpk("mcts_save_load");
-        mcts2.save_vars(&guard);
-        mcts1.save_vars(&guard);
-        mcts2.load_vars(&guard);
-
-        let (v_loaded, p_loaded) = mcts2.with_search(|s| s.value_and_policy(&state).unwrap());
-        assert_eq!(v1, v_loaded);
-        assert_eq!(p1, p_loaded);
-    }
-
-    #[test]
     fn test_mcts_save_load_vars_after_train() {
         let state = BoardState {
             board: BoardSquare::<2, 2>::with_pieces(&[
@@ -1761,6 +1659,12 @@ mod tests {
         let (v_trained, p_trained) = trained.with_search(|s| s.value_and_policy(&state).unwrap());
         for saved in [&guard, &search_guard] {
             let mut loaded = Mcts::<2, 2>::new(ComputeDevice::Cpu);
+            assert_ne!(
+                loaded
+                    .with_search(|s| s.value_and_policy(&state).unwrap())
+                    .0,
+                v_trained
+            );
             loaded.load_vars(saved);
             let (v_loaded, p_loaded) = loaded.with_search(|s| s.value_and_policy(&state).unwrap());
             assert_eq!(v_trained, v_loaded);

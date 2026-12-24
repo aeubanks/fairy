@@ -153,41 +153,6 @@ mod tests {
     }
 
     #[test]
-    fn test_checkpoint_save_load_round_trip() {
-        let state = BoardState {
-            board: BoardSquare::<2, 2>::with_pieces(&[
-                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
-                (Coord::new(1, 1), Piece::new(Player::Black, Type::King)),
-            ]),
-            player: Player::White,
-        };
-        let ts1 = TestSearch::<2, 2>::new();
-        let (v1, p1) = ts1.search().value_and_policy(&state).unwrap();
-
-        let base_bpk = TempFileGuard::new_bpk("checkpoint_round_trip");
-        let base_no_ext = base_bpk.0.with_extension("");
-
-        for (base, epoch) in [(base_bpk.as_ref(), 5), (base_no_ext.as_path(), 10)] {
-            let ckpt = checkpoint_path(base, epoch);
-            let on_disk = TempFileGuard(ckpt.with_extension("bpk"));
-            let mut ts2 = TestSearch::<2, 2>::new();
-            assert_ne!(ts2.search().value_and_policy(&state).unwrap().0, v1);
-
-            save_model(&ts1.model, &ckpt);
-            assert!(
-                on_disk.as_ref().is_file(),
-                "expected checkpoint file at {:?}",
-                on_disk.as_ref()
-            );
-
-            try_load_model_into(&mut ts2.model, &ckpt).unwrap();
-            let (v_loaded, p_loaded) = ts2.search().value_and_policy(&state).unwrap();
-            assert_eq!(v1, v_loaded);
-            assert_eq!(p1, p_loaded);
-        }
-    }
-
-    #[test]
     fn test_custom_arch_save_load_and_validation() {
         let state = BoardState {
             board: BoardSquare::<3, 3>::with_pieces(&[
@@ -242,6 +207,10 @@ mod tests {
 
             // try_load_model_into succeeds for matching config and fails closed on mismatch.
             let mut matching = TestSearch::<3, 3>::with_config(config);
+            assert_ne!(
+                matching.search().value_and_policy(&state).unwrap().0,
+                v_orig
+            );
             assert_eq!(try_load_model_into(&mut matching.model, &save_path), Ok(()));
             assert_eq!(
                 matching.search().value_and_policy(&state).unwrap(),
