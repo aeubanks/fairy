@@ -30,13 +30,13 @@ impl ComputeDevice {
             Self::Cuda(idx) => Device::cuda(idx),
         }
     }
+}
 
-    pub(crate) fn inference_dtype(self, device: &Device) -> FloatDType {
-        match self {
-            Self::Cpu => FloatDType::F32,
-            Self::Cuda(_) if device.supports_dtype(FloatDType::BF16) => FloatDType::BF16,
-            Self::Cuda(_) => FloatDType::F32,
-        }
+pub(crate) fn inference_dtype(device: &Device) -> FloatDType {
+    if device.supports_dtype(FloatDType::BF16) {
+        FloatDType::BF16
+    } else {
+        FloatDType::F32
     }
 }
 
@@ -1062,7 +1062,7 @@ mod tests {
         }
 
         let dev = Device::flex();
-        assert_eq!(ComputeDevice::Cpu.inference_dtype(&dev), FloatDType::F32);
+        assert_eq!(inference_dtype(&dev), FloatDType::BF16);
 
         let cfg = NNConfig {
             body_num_filters: nz(8),

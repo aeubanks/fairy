@@ -8,7 +8,9 @@ use super::game::{BoardState, GameOutcome, all_possible_moves_idx, flip_move_for
 use super::mcts::{MctsExample, MctsSearch, PlayoutCap, SearchConfig};
 use crate::batch_eval::{BatchQueue, DEFAULT_FLUSH_TIMEOUT};
 use crate::board::{Move, presets};
-use crate::nn::{ComputeDevice, NNConfig, NNConfigOverrides, PolicyValueNet, boards_to_tensor};
+use crate::nn::{
+    ComputeDevice, NNConfig, NNConfigOverrides, PolicyValueNet, boards_to_tensor, inference_dtype,
+};
 use crate::player::Player;
 use crate::timer::Timer;
 use burn::module::Module;
@@ -485,7 +487,6 @@ struct Mcts<const W: usize, const H: usize> {
     model: PolicyValueNet,
     optim: ModuleOptimizer,
     device: Device,
-    compute_device: ComputeDevice,
 }
 
 impl<const W: usize, const H: usize> Mcts<W, H> {
@@ -524,7 +525,6 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             model,
             optim,
             device,
-            compute_device,
         }
     }
 
@@ -596,7 +596,6 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             mut model,
             mut optim,
             device,
-            compute_device,
         } = self;
 
         let search_config = SearchConfig {
@@ -615,7 +614,7 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
         });
         let stop = AtomicBool::new(false);
         let train_device = device.clone().autodiff();
-        let inference_dtype = compute_device.inference_dtype(&device);
+        let inference_dtype = inference_dtype(&device);
 
         let model = std::thread::scope(|s| {
             // Owned inside the scope before spawning workers so any panic (including thread spawn,
@@ -775,7 +774,6 @@ impl<const W: usize, const H: usize> Mcts<W, H> {
             model,
             optim,
             device,
-            compute_device,
         }
     }
 }
@@ -949,9 +947,7 @@ pub fn train_ai(config: TrainAiConfig) {
 
     println!("---------------------------");
     println!("playing game...");
-    let infer_model = mcts
-        .model
-        .to_inference(mcts.compute_device.inference_dtype(&mcts.device));
+    let infer_model = mcts.model.to_inference(inference_dtype(&mcts.device));
     let search = mcts.search_with(&infer_model);
     let mut visited = FxHashSet::default();
     let mut node = search
@@ -1762,10 +1758,7 @@ mod tests {
         } else {
             burn::tensor::FloatDType::F32
         };
-        assert_eq!(
-            ComputeDevice::Cuda(0).inference_dtype(&cuda_dev),
-            expected_dtype
-        );
+        assert_eq!(inference_dtype(&cuda_dev), expected_dtype);
         let state = opposing_kings_state::<1, 3>();
         let empty_board = BoardSquare::<1, 3>::default();
         let cfg = tiny_nn_config(8, 1);

@@ -4,7 +4,9 @@ use super::mcts::{EvalOutput, MctsSearch, SearchConfig};
 use crate::batch_eval::{BatchQueue, BatchWorker, DEFAULT_FLUSH_TIMEOUT, Stopped};
 use crate::board::{Board, Move, presets};
 use crate::moves;
-use crate::nn::{ComputeDevice, EncodedBoard, PolicyValueNet, encoded_boards_to_tensor};
+use crate::nn::{
+    ComputeDevice, EncodedBoard, PolicyValueNet, encoded_boards_to_tensor, inference_dtype,
+};
 use crate::player::Player;
 use crate::timer::Timer;
 use burn::tensor::{Device, Tensor};
@@ -441,7 +443,7 @@ pub fn play_match(config: MatchConfig) {
         all_possible_moves_idx(starting_state.board.width(), starting_state.board.height());
     let num_moves = all_possible_moves_idx.len();
     let device = config.device.to_burn_device();
-    let inference_dtype = config.device.inference_dtype(&device);
+    let inference_dtype = inference_dtype(&device);
 
     info!("loading model A from {:?}", config.model_a_path);
     let model_a =

@@ -4,7 +4,9 @@ use super::game::{
 };
 use crate::batch_eval::{BatchWorker, Stopped};
 use crate::board::Move;
-use crate::nn::{ComputeDevice, EncodedBoard, NNConfig, PolicyValueNet, boards_to_tensor};
+use crate::nn::{
+    ComputeDevice, EncodedBoard, NNConfig, PolicyValueNet, boards_to_tensor, inference_dtype,
+};
 use burn::tensor::Device;
 use rand::distributions::Open01;
 use rand::{Rng, thread_rng};
@@ -614,7 +616,7 @@ impl<const W: usize, const H: usize> NnPlayer<W, H> {
         let device = compute_device.to_burn_device();
         let model = Box::new(
             try_load_model::<W, H>(path, num_moves, &device)?
-                .to_inference(compute_device.inference_dtype(&device)),
+                .to_inference(inference_dtype(&device)),
         );
         Ok(Self {
             all_possible_moves_idx,
@@ -1474,6 +1476,7 @@ mod tests {
         let pre_meta_player =
             NnPlayer::<3, 3>::load(&pre_meta_guard, nz(4), 1.0, ComputeDevice::Cpu).unwrap();
         assert_eq!(pre_meta_player.config(), NNConfig::DEFAULT);
+        assert_eq!(pre_meta_player.model_dtype(), burn::tensor::DType::BF16);
         let mut game = GameState::new(board.clone(), Player::White);
         let mv = pre_meta_player.select_move(&mut game).unwrap();
         assert_eq!(mv.total_visits, 4);
