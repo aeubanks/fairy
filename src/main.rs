@@ -6,8 +6,7 @@ use fairy::nn::{ComputeDevice, NNConfigOverrides};
 use fairy::nn_ai::{DrawReason, GameState, GameTermination, NnMove, NnPlayer};
 use fairy::piece::{Type::*, *};
 use fairy::player::{Player, Player::*};
-use fairy::tablebase::*;
-use fairy::tablebase::{Tablebase, generate_tablebase};
+use fairy::tablebase::{PieceSet, generate_tablebase, generate_tablebase_parallel};
 use fairy::timer::Timer;
 use fairy::{nn_ai, nn_tablebase};
 use log::info;
@@ -51,30 +50,10 @@ impl From<PlaySide> for Player {
 
 enum Opponent<const W: usize, const H: usize> {
     Human,
-    Cpu {
-        side: Player,
-        tablebase: Tablebase<W, H>,
-    },
     Nn {
         side: Player,
         player: NnPlayer<W, H>,
     },
-}
-
-fn play_tablebase() -> Tablebase<6, 6> {
-    let mut all_pieces = Vec::new();
-    for ty in [Pawn, Knight, Rook, Queen] {
-        for pl in [White, Black] {
-            all_pieces.push(Piece::new(pl, ty));
-        }
-    }
-    let wk = Piece::new(White, King);
-    let bk = Piece::new(Black, King);
-    let mut sets = vec![];
-    for p in &all_pieces {
-        sets.push(PieceSet::new(&[wk, bk, *p]));
-    }
-    generate_tablebase(&sets)
 }
 
 fn format_move(m: Move) -> String {
@@ -167,35 +146,6 @@ fn play_game_with_io<const W: usize, const H: usize>(
         let player = game.player();
         writeln!(output, "{player:?} turn")?;
         match &opponent {
-            Opponent::Cpu { side, tablebase } if *side == player => {
-                let board = game.board();
-                let mut num_pieces = 0;
-                board.foreach_piece(|_, _| num_pieces += 1);
-
-                let m = if num_pieces > 3 {
-                    use rand::Rng;
-                    writeln!(output, "randomly moving")?;
-                    let all = all_legal_moves(board, player);
-                    all[rand::thread_rng().gen_range(0..all.len())]
-                } else {
-                    let (m, depth, move_type) = tablebase.result_for_real_board(player, board);
-                    match move_type {
-                        TBMoveType::Win => {
-                            writeln!(output, "{depth} moves until checkmating player")?
-                        }
-                        TBMoveType::Lose => writeln!(
-                            output,
-                            "{depth} moves until checkmated by player (optimally)"
-                        )?,
-                        TBMoveType::Draw => {
-                            writeln!(output, "moving to known safe drawn position")?
-                        }
-                    }
-                    m
-                };
-                writeln!(output, "CPU played {}", format_move(m))?;
-                game.make_move(m);
-            }
             Opponent::Nn { side, player: nn } if *side == player => {
                 let start = Instant::now();
                 let nn_move = nn
@@ -204,7 +154,7 @@ fn play_game_with_io<const W: usize, const H: usize>(
                 writeln!(output, "{}", format_nn_move(nn_move, start.elapsed()))?;
                 game.make_move(nn_move.mv);
             }
-            Opponent::Human | Opponent::Cpu { .. } | Opponent::Nn { .. } => {
+            Opponent::Human | Opponent::Nn { .. } => {
                 write!(output, "> ")?;
                 output.flush()?;
 
@@ -550,73 +500,52 @@ impl NnMatchArgs {
 
 #[derive(Args, Debug, Default, PartialEq)]
 struct PlayArgs {
-    #[arg(long = "cpu", short, group = "opponent")]
-    cpu: bool,
-    #[arg(long = "nn", group = "opponent")]
+    #[arg(long)]
     nn: Option<PathBuf>,
     #[arg(
         long,
         value_enum,
-        requires = "opponent",
+        requires = "nn",
         help = "Side played by the human [default: white]"
     )]
     side: Option<PlaySide>,
-    // `conflicts_with = "cpu"` is required alongside `requires = "nn"` because clap waives
-    // `requires` on a group member when another member of the exclusive `opponent` group is set.
     #[arg(
         long,
         requires = "nn",
-        conflicts_with = "cpu",
         help = "Number of MCTS rollouts per move [default: 100]"
     )]
     num_rollouts_per_state: Option<NonZeroUsize>,
     #[arg(
         long,
         requires = "nn",
-        conflicts_with = "cpu",
         value_parser = parse_non_negative_finite_f32,
         help = "MCTS exploration constant [default: 1.0]"
     )]
     exploration_factor: Option<f32>,
-    #[arg(
-        long,
-        requires = "nn",
-        conflicts_with = "cpu",
-        help = PLAY_DEVICE_HELP
-    )]
+    #[arg(long, requires = "nn", help = PLAY_DEVICE_HELP)]
     device: Option<ComputeDevice>,
 }
 
 impl PlayArgs {
     fn into_opponent(self) -> std::io::Result<Opponent<6, 6>> {
-        let ai_side = Player::from(self.side.unwrap_or(PlaySide::White)).next();
-        match (self.cpu, self.nn) {
-            (false, None) => Ok(Opponent::Human),
-            (true, None) => Ok(Opponent::Cpu {
-                side: ai_side,
-                tablebase: play_tablebase(),
-            }),
-            (false, Some(path)) => {
-                let rollouts = self.num_rollouts_per_state.unwrap_or(DEFAULT_PLAY_ROLLOUTS);
-                let exploration = self.exploration_factor.unwrap_or(DEFAULT_PLAY_EXPLORATION);
-                let device = self.device.unwrap_or_default();
-                let player = NnPlayer::<6, 6>::load(&path, rollouts, exploration, device)
-                    .map_err(std::io::Error::other)?;
-                info!(
-                    "loaded NN from {:?} on device {} with config {:?} (rollouts={}, exploration={})",
-                    path,
-                    device,
-                    player.config(),
-                    rollouts,
-                    exploration
-                );
-                Ok(Opponent::Nn {
-                    side: ai_side,
-                    player,
-                })
-            }
-            (true, Some(_)) => unreachable!("clap group \"opponent\" prevents both --cpu and --nn"),
-        }
+        let Some(path) = self.nn else {
+            return Ok(Opponent::Human);
+        };
+        let side = Player::from(self.side.unwrap_or(PlaySide::White)).next();
+        let rollouts = self.num_rollouts_per_state.unwrap_or(DEFAULT_PLAY_ROLLOUTS);
+        let exploration = self.exploration_factor.unwrap_or(DEFAULT_PLAY_EXPLORATION);
+        let device = self.device.unwrap_or_default();
+        let player = NnPlayer::<6, 6>::load(&path, rollouts, exploration, device)
+            .map_err(std::io::Error::other)?;
+        info!(
+            "loaded NN from {:?} on device {} with config {:?} (rollouts={}, exploration={})",
+            path,
+            device,
+            player.config(),
+            rollouts,
+            exploration
+        );
+        Ok(Opponent::Nn { side, player })
     }
 }
 
@@ -1145,23 +1074,6 @@ mod tests {
         };
 
         assert_eq!(parse_play(&[]), PlayArgs::default());
-        for flag in ["--cpu", "-c"] {
-            assert_eq!(
-                parse_play(&[flag]),
-                PlayArgs {
-                    cpu: true,
-                    ..PlayArgs::default()
-                }
-            );
-        }
-        assert_eq!(
-            parse_play(&["--cpu", "--side", "black"]),
-            PlayArgs {
-                cpu: true,
-                side: Some(PlaySide::Black),
-                ..PlayArgs::default()
-            }
-        );
         assert_eq!(
             parse_play(&["--nn", "model.bpk"]),
             PlayArgs {
@@ -1183,7 +1095,6 @@ mod tests {
                 CUSTOM_GPU_ARG,
             ]),
             PlayArgs {
-                cpu: false,
                 nn: Some(PathBuf::from("model.bpk")),
                 side: Some(PlaySide::Black),
                 num_rollouts_per_state: Some(nz(25)),
@@ -1193,24 +1104,19 @@ mod tests {
         );
 
         for invalid in [
-            &["--cpu", "--nn", "m.bpk"][..],
-            &["-c", "--nn", "m.bpk"],
+            &["--cpu"][..],
+            &["-c"],
             &["--side", "black"],
             &["--side", "white"],
             &["--num-rollouts-per-state", "10"],
             &["--exploration-factor", "0.5"],
             &["--device", ACTIVE_GPU_ARG],
             &["--device", "cpu"],
-            &["--cpu", "--num-rollouts-per-state", "10"],
-            &["--cpu", "--exploration-factor", "0.5"],
-            &["--cpu", "--device", ACTIVE_GPU_ARG],
-            &["--cpu", "--device", "cpu"],
             &["--nn", "m.bpk", "--num-rollouts-per-state", "0"],
             &["--nn", "m.bpk", "--exploration-factor=-0.1"],
             &["--nn", "m.bpk", "--exploration-factor=NaN"],
             &["--nn", "m.bpk", "--exploration-factor=inf"],
             &["--nn", "m.bpk", "--device", "gpu"],
-            &["--cpu", "--side", "red"],
             &["--nn", "m.bpk", "--side", "red"],
         ] {
             assert!(parse(invalid).is_err(), "expected failure for {invalid:?}");
@@ -1299,27 +1205,21 @@ mod tests {
                 .contains("Draw (repetition)!")
         );
 
-        // Opponent::Cpu with a 1x2 tablebase: AI moves first as White and wins.
-        let wk = Piece::new(White, King);
-        let bk = Piece::new(Black, King);
-        let tb = generate_tablebase::<1, 2>(&[PieceSet::new(&[wk, bk])]);
-        let capture_board =
-            BoardSquare::<1, 2>::with_pieces(&[(Coord::new(0, 0), wk), (Coord::new(0, 1), bk)]);
+        // Opponent::Human: king capture wins on 1x2.
         let mut out = Vec::new();
-        let mut input = Cursor::new("");
+        let mut input = Cursor::new("0 0 0 1\n");
+        let capture_board = BoardSquare::<1, 2>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(White, King)),
+            (Coord::new(0, 1), Piece::new(Black, King)),
+        ]);
         play_game_with_io(
             GameState::new(capture_board, White),
-            Opponent::Cpu {
-                side: White,
-                tablebase: tb,
-            },
+            Opponent::Human,
             &mut input,
             &mut out,
         )
         .unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("CPU played 0 0 -> 0 1"), "{text}");
-        assert!(text.contains("White wins!"), "{text}");
+        assert!(String::from_utf8(out).unwrap().contains("White wins!"));
 
         // NN move formatting (positive win eval and normalized +0.00 draw eval).
         assert_eq!(
