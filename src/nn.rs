@@ -14,12 +14,22 @@ use std::str::FromStr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComputeDevice {
     Cpu,
+    #[cfg(not(target_os = "macos"))]
     Cuda(usize),
+    #[cfg(target_os = "macos")]
+    Metal,
 }
 
 impl Default for ComputeDevice {
     fn default() -> Self {
-        Self::Cuda(0)
+        #[cfg(target_os = "macos")]
+        {
+            Self::Metal
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self::Cuda(0)
+        }
     }
 }
 
@@ -27,7 +37,10 @@ impl ComputeDevice {
     pub(crate) fn to_burn_device(self) -> Device {
         match self {
             Self::Cpu => Device::flex(),
+            #[cfg(not(target_os = "macos"))]
             Self::Cuda(idx) => Device::cuda(idx),
+            #[cfg(target_os = "macos")]
+            Self::Metal => Device::metal(burn::tensor::DeviceKind::DefaultDevice),
         }
     }
 }
@@ -44,7 +57,10 @@ impl fmt::Display for ComputeDevice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cpu => f.write_str("cpu"),
+            #[cfg(not(target_os = "macos"))]
             Self::Cuda(idx) => write!(f, "cuda:{idx}"),
+            #[cfg(target_os = "macos")]
+            Self::Metal => f.write_str("metal"),
         }
     }
 }
@@ -55,7 +71,11 @@ impl FromStr for ComputeDevice {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "cpu" | "flex" => Ok(Self::Cpu),
+            #[cfg(target_os = "macos")]
+            "metal" => Ok(Self::Metal),
+            #[cfg(not(target_os = "macos"))]
             "cuda" => Ok(Self::Cuda(0)),
+            #[cfg(not(target_os = "macos"))]
             _ => {
                 if let Some(rest) = s.strip_prefix("cuda:") {
                     if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
@@ -69,6 +89,10 @@ impl FromStr for ComputeDevice {
                     "invalid compute device {s:?}: expected \"cpu\", \"flex\", \"cuda\", or \"cuda:<N>\""
                 ))
             }
+            #[cfg(target_os = "macos")]
+            _ => Err(format!(
+                "invalid compute device {s:?}: expected \"cpu\", \"flex\", or \"metal\""
+            )),
         }
     }
 }
@@ -999,56 +1023,93 @@ mod tests {
 
     #[test]
     fn test_compute_device_parse_and_display() {
-        assert_eq!(ComputeDevice::default(), ComputeDevice::Cuda(0));
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(ComputeDevice::default(), ComputeDevice::Cuda(0));
 
-        for (raw, expected) in [
-            ("cpu", ComputeDevice::Cpu),
-            ("flex", ComputeDevice::Cpu),
-            ("cuda", ComputeDevice::Cuda(0)),
-            ("cuda:0", ComputeDevice::Cuda(0)),
-            ("cuda:1", ComputeDevice::Cuda(1)),
-            ("cuda:12", ComputeDevice::Cuda(12)),
-        ] {
-            assert_eq!(raw.parse::<ComputeDevice>(), Ok(expected), "input={raw:?}");
+            for (raw, expected) in [
+                ("cpu", ComputeDevice::Cpu),
+                ("flex", ComputeDevice::Cpu),
+                ("cuda", ComputeDevice::Cuda(0)),
+                ("cuda:0", ComputeDevice::Cuda(0)),
+                ("cuda:1", ComputeDevice::Cuda(1)),
+                ("cuda:12", ComputeDevice::Cuda(12)),
+            ] {
+                assert_eq!(raw.parse::<ComputeDevice>(), Ok(expected), "input={raw:?}");
+            }
+
+            for device in [
+                ComputeDevice::Cpu,
+                ComputeDevice::Cuda(0),
+                ComputeDevice::Cuda(3),
+            ] {
+                let formatted = device.to_string();
+                assert_eq!(
+                    formatted.parse::<ComputeDevice>(),
+                    Ok(device),
+                    "round-trip failed for {device:?} -> {formatted:?}"
+                );
+            }
+            assert_eq!(ComputeDevice::Cpu.to_string(), "cpu");
+            assert_eq!(ComputeDevice::Cuda(0).to_string(), "cuda:0");
+            assert_eq!(ComputeDevice::Cuda(2).to_string(), "cuda:2");
+
+            for invalid in [
+                "",
+                "cuda:",
+                "cuda:-1",
+                "cuda:+0",
+                "cuda: 0",
+                "cuda:0 ",
+                " cpu",
+                "cpu ",
+                "cuda:abc",
+                "cuda:99999999999999999999999999999999",
+                "CPU",
+                "CUDA",
+                "wgpu",
+                "gpu",
+                "metal",
+            ] {
+                assert!(
+                    invalid.parse::<ComputeDevice>().is_err(),
+                    "expected error for {invalid:?}"
+                );
+            }
         }
 
-        for device in [
-            ComputeDevice::Cpu,
-            ComputeDevice::Cuda(0),
-            ComputeDevice::Cuda(3),
-        ] {
-            let formatted = device.to_string();
-            assert_eq!(
-                formatted.parse::<ComputeDevice>(),
-                Ok(device),
-                "round-trip failed for {device:?} -> {formatted:?}"
-            );
-        }
-        assert_eq!(ComputeDevice::Cpu.to_string(), "cpu");
-        assert_eq!(ComputeDevice::Cuda(0).to_string(), "cuda:0");
-        assert_eq!(ComputeDevice::Cuda(2).to_string(), "cuda:2");
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(ComputeDevice::default(), ComputeDevice::Metal);
 
-        for invalid in [
-            "",
-            "cuda:",
-            "cuda:-1",
-            "cuda:+0",
-            "cuda: 0",
-            "cuda:0 ",
-            " cpu",
-            "cpu ",
-            "cuda:abc",
-            "cuda:99999999999999999999999999999999",
-            "CPU",
-            "CUDA",
-            "wgpu",
-            "gpu",
-            "metal",
-        ] {
-            assert!(
-                invalid.parse::<ComputeDevice>().is_err(),
-                "expected error for {invalid:?}"
-            );
+            for (raw, expected) in [
+                ("cpu", ComputeDevice::Cpu),
+                ("flex", ComputeDevice::Cpu),
+                ("metal", ComputeDevice::Metal),
+            ] {
+                assert_eq!(raw.parse::<ComputeDevice>(), Ok(expected), "input={raw:?}");
+            }
+
+            for device in [ComputeDevice::Cpu, ComputeDevice::Metal] {
+                let formatted = device.to_string();
+                assert_eq!(
+                    formatted.parse::<ComputeDevice>(),
+                    Ok(device),
+                    "round-trip failed for {device:?} -> {formatted:?}"
+                );
+            }
+            assert_eq!(ComputeDevice::Cpu.to_string(), "cpu");
+            assert_eq!(ComputeDevice::Metal.to_string(), "metal");
+
+            for invalid in [
+                "", " cpu", "cpu ", " metal", "metal ", "metal:", "metal:0", "CPU", "METAL",
+                "wgpu", "gpu", "cuda", "cuda:0",
+            ] {
+                assert!(
+                    invalid.parse::<ComputeDevice>().is_err(),
+                    "expected error for {invalid:?}"
+                );
+            }
         }
     }
 

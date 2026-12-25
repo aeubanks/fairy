@@ -1749,16 +1749,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CUDA runtime"]
-    fn test_cuda_end_to_end_smoke() {
+    #[ignore = "requires GPU runtime"]
+    fn test_gpu_end_to_end_smoke() {
+        let gpu_device = ComputeDevice::default();
         let cpu_dev = ComputeDevice::Cpu.to_burn_device();
-        let cuda_dev = ComputeDevice::Cuda(0).to_burn_device();
-        let expected_dtype = if cuda_dev.supports_dtype(burn::tensor::FloatDType::BF16) {
+        let gpu_dev = gpu_device.to_burn_device();
+        let expected_dtype = if gpu_dev.supports_dtype(burn::tensor::FloatDType::BF16) {
             burn::tensor::FloatDType::BF16
         } else {
             burn::tensor::FloatDType::F32
         };
-        assert_eq!(inference_dtype(&cuda_dev), expected_dtype);
+        assert_eq!(inference_dtype(&gpu_dev), expected_dtype);
         let state = opposing_kings_state::<1, 2>();
         let cfg = NNConfig {
             body_num_filters: nz(1),
@@ -1772,7 +1773,7 @@ mod tests {
 
         let inputs = [(&state.board, Player::White)];
         let xs_cpu = boards_to_tensor(inputs, &cpu_dev);
-        let xs_cuda = boards_to_tensor(inputs, &cuda_dev);
+        let xs_gpu = boards_to_tensor(inputs, &gpu_dev);
 
         let forward_vecs = |model: &PolicyValueNet, xs: Tensor<4>| {
             let (ps, vs) = model.forward(xs);
@@ -1791,68 +1792,67 @@ mod tests {
             }
         };
 
-        // 1. CPU <-> CUDA forward parity.
+        // 1. CPU <-> GPU forward parity.
         let cpu_model = PolicyValueNet::new(1, 2, num_moves, cfg, &cpu_dev);
         let (cpu_ps, cpu_vs) = forward_vecs(&cpu_model, xs_cpu.clone());
 
-        let transferred_cuda = cpu_model.clone().to_device(&cuda_dev);
-        assert_eq!(transferred_cuda.config(), cfg);
-        let (tr_ps, tr_vs) = forward_vecs(&transferred_cuda, xs_cuda.clone());
+        let transferred_gpu = cpu_model.clone().to_device(&gpu_dev);
+        assert_eq!(transferred_gpu.config(), cfg);
+        let (tr_ps, tr_vs) = forward_vecs(&transferred_gpu, xs_gpu.clone());
         assert_outputs_close(&cpu_ps, &tr_ps, 1e-4, "to_device policy");
         assert_outputs_close(&cpu_vs, &tr_vs, 1e-4, "to_device value");
 
-        // 2. .bpk CPU <-> CUDA cross-loading.
-        let cpu_ckpt = TempFileGuard::new_bpk("cuda_e2e_cpu_to_cuda");
+        // 2. .bpk CPU <-> GPU cross-loading.
+        let cpu_ckpt = TempFileGuard::new_bpk("gpu_e2e_cpu_to_gpu");
         save_model(&cpu_model, &cpu_ckpt);
 
-        let cuda_model = try_load_model::<1, 2>(&cpu_ckpt, num_moves, &cuda_dev).unwrap();
-        assert_eq!(cuda_model.config(), cfg);
-        let (cuda_ps, cuda_vs) = forward_vecs(&cuda_model, xs_cuda);
-        assert_outputs_close(&cpu_ps, &cuda_ps, 1e-4, "CPU->CUDA policy");
-        assert_outputs_close(&cpu_vs, &cuda_vs, 1e-4, "CPU->CUDA value");
+        let gpu_model = try_load_model::<1, 2>(&cpu_ckpt, num_moves, &gpu_dev).unwrap();
+        assert_eq!(gpu_model.config(), cfg);
+        let (gpu_ps, gpu_vs) = forward_vecs(&gpu_model, xs_gpu);
+        assert_outputs_close(&cpu_ps, &gpu_ps, 1e-4, "CPU->GPU policy");
+        assert_outputs_close(&cpu_vs, &gpu_vs, 1e-4, "CPU->GPU value");
 
-        let cuda_infer_model = cuda_model.to_inference(expected_dtype);
+        let gpu_infer_model = gpu_model.to_inference(expected_dtype);
         assert_eq!(
-            cuda_infer_model.dtype(),
+            gpu_infer_model.dtype(),
             burn::tensor::DType::from(expected_dtype)
         );
         let (cpu_flat, cpu_row_len) = cpu_model.forward_flat(xs_cpu.clone());
-        let xs_cuda_infer = boards_to_tensor(inputs, (&cuda_dev, cuda_infer_model.dtype()));
-        let (cuda_infer_flat, cuda_infer_row_len) = cuda_infer_model.forward_flat(xs_cuda_infer);
-        assert_eq!(cuda_infer_row_len, cpu_row_len);
+        let xs_gpu_infer = boards_to_tensor(inputs, (&gpu_dev, gpu_infer_model.dtype()));
+        let (gpu_infer_flat, gpu_infer_row_len) = gpu_infer_model.forward_flat(xs_gpu_infer);
+        assert_eq!(gpu_infer_row_len, cpu_row_len);
         let infer_tol = match expected_dtype {
             burn::tensor::FloatDType::BF16 => 5e-2,
             _ => 1e-4,
         };
         assert_outputs_close(
             &cpu_flat,
-            &cuda_infer_flat,
+            &gpu_infer_flat,
             infer_tol,
-            "CUDA inference forward_flat",
+            "GPU inference forward_flat",
         );
 
-        let cuda_player =
-            NnPlayer::<1, 2>::load(&cpu_ckpt, nz(2), 1.0, ComputeDevice::Cuda(0)).unwrap();
-        assert_eq!(cuda_player.config(), cfg);
+        let gpu_player = NnPlayer::<1, 2>::load(&cpu_ckpt, nz(2), 1.0, gpu_device).unwrap();
+        assert_eq!(gpu_player.config(), cfg);
         assert_eq!(
-            cuda_player.model_dtype(),
+            gpu_player.model_dtype(),
             burn::tensor::DType::from(expected_dtype)
         );
         let mut game = GameState::new(state.board.clone(), state.player);
-        let nn_move = cuda_player.select_move(&mut game).unwrap();
+        let nn_move = gpu_player.select_move(&mut game).unwrap();
         assert_eq!(nn_move.total_visits, 2);
         assert!(moves::all_legal_moves(game.board(), Player::White).contains(&nn_move.mv));
 
-        let cuda_ckpt = TempFileGuard::new_bpk("cuda_e2e_cuda_to_cpu");
-        save_model(&cuda_model, &cuda_ckpt);
+        let gpu_ckpt = TempFileGuard::new_bpk("gpu_e2e_gpu_to_cpu");
+        save_model(&gpu_model, &gpu_ckpt);
 
-        let reloaded_cpu = try_load_model::<1, 2>(&cuda_ckpt, num_moves, &cpu_dev).unwrap();
+        let reloaded_cpu = try_load_model::<1, 2>(&gpu_ckpt, num_moves, &cpu_dev).unwrap();
         assert_eq!(reloaded_cpu.config(), cfg);
         let (reloaded_ps, reloaded_vs) = forward_vecs(&reloaded_cpu, xs_cpu);
-        assert_outputs_close(&cpu_ps, &reloaded_ps, 1e-5, "CUDA->CPU policy");
-        assert_outputs_close(&cpu_vs, &reloaded_vs, 1e-5, "CUDA->CPU value");
+        assert_outputs_close(&cpu_ps, &reloaded_ps, 1e-5, "GPU->CPU policy");
+        assert_outputs_close(&cpu_vs, &reloaded_vs, 1e-5, "GPU->CPU value");
 
-        // 3. ComputeDevice::Cuda(0) training and eval_vs_random.
+        // 3. GPU training and eval_vs_random.
         let params = MctsParams {
             num_games_per_epoch: 1,
             playout_cap: PlayoutCap::fixed(nz(2)),
@@ -1863,11 +1863,11 @@ mod tests {
             nn_config: cfg,
             ..MctsParams::for_testing()
         };
-        let mut mcts = Mcts::<1, 2>::with_params(ComputeDevice::Cuda(0), params);
+        let mut mcts = Mcts::<1, 2>::with_params(gpu_device, params);
         mcts.load_vars(&cpu_ckpt);
         let (before_v, _) = mcts.with_search(|s| s.value_and_policy(&state).unwrap());
         let mut replay_buffer = ReplayBuffer::new(nz(256));
-        let trained_ckpt = TempFileGuard::new_bpk("cuda_e2e_trained_ckpt");
+        let trained_ckpt = TempFileGuard::new_bpk("gpu_e2e_trained_ckpt");
 
         let mut seen_epochs = Vec::new();
         let mut total_positions = 0;
@@ -1913,13 +1913,13 @@ mod tests {
         let (cpu_v, _) = cpu_loaded.with_search(|s| s.value_and_policy(&state).unwrap());
         assert!(
             (cpu_v - after_v).abs() <= 1e-4,
-            "CUDA->CPU checkpoint value mismatch: cuda={after_v}, cpu={cpu_v}"
+            "GPU->CPU checkpoint value mismatch: gpu={after_v}, cpu={cpu_v}"
         );
 
-        // 4. ComputeDevice::Cuda(0) eval_match (inference-cast models).
-        let trained_cuda_model = trained.model.to_inference(expected_dtype);
+        // 4. GPU eval_match (inference-cast models).
+        let trained_gpu_model = trained.model.to_inference(expected_dtype);
         assert_eq!(
-            trained_cuda_model.dtype(),
+            trained_gpu_model.dtype(),
             burn::tensor::DType::from(expected_dtype)
         );
         let match_search_config = SearchConfig {
@@ -1929,10 +1929,10 @@ mod tests {
         };
         let match_stats = eval_match(
             match_search_config,
-            &cuda_infer_model,
+            &gpu_infer_model,
             match_search_config,
-            &trained_cuda_model,
-            &cuda_dev,
+            &trained_gpu_model,
+            &gpu_dev,
             BatchConfig::resolve(nz(1), None),
             &[state],
         );

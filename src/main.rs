@@ -22,6 +22,18 @@ const DEFAULT_PLAY_ROLLOUTS: NonZeroUsize = NonZeroUsize::new(100).unwrap();
 const DEFAULT_PLAY_EXPLORATION: f32 = 1.0;
 const DEFAULT_LOG_FILTER: &str = "warn,fairy=info";
 
+#[cfg(target_os = "macos")]
+const DEVICE_HELP: &str = "Compute device (cpu, flex, metal)";
+#[cfg(not(target_os = "macos"))]
+const DEVICE_HELP: &str = "Compute device (cpu, flex, cuda, cuda:<N>)";
+
+#[cfg(target_os = "macos")]
+const PLAY_DEVICE_HELP: &str =
+    "Compute device for NN inference (cpu, flex, metal) [default: metal]";
+#[cfg(not(target_os = "macos"))]
+const PLAY_DEVICE_HELP: &str =
+    "Compute device for NN inference (cpu, flex, cuda, cuda:<N>) [default: cuda:0]";
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum PlaySide {
     White,
@@ -431,7 +443,7 @@ struct NnAiArgs {
     #[arg(
         long,
         default_value_t = ComputeDevice::default(),
-        help = "Compute device (cpu, flex, cuda, cuda:<N>)"
+        help = DEVICE_HELP
     )]
     device: ComputeDevice,
     #[command(flatten)]
@@ -502,7 +514,7 @@ struct NnMatchArgs {
     #[arg(
         long,
         default_value_t = ComputeDevice::default(),
-        help = "Compute device (cpu, flex, cuda, cuda:<N>)"
+        help = DEVICE_HELP
     )]
     device: ComputeDevice,
     #[arg(
@@ -570,7 +582,7 @@ struct PlayArgs {
         long,
         requires = "nn",
         conflicts_with = "cpu",
-        help = "Compute device for NN inference (cpu, flex, cuda, cuda:<N>) [default: cuda:0]"
+        help = PLAY_DEVICE_HELP
     )]
     device: Option<ComputeDevice>,
 }
@@ -627,7 +639,7 @@ enum Command {
         #[arg(
             long,
             default_value_t = ComputeDevice::default(),
-            help = "Compute device (cpu, flex, cuda, cuda:<N>)"
+            help = DEVICE_HELP
         )]
         device: ComputeDevice,
         #[command(flatten)]
@@ -639,7 +651,7 @@ enum Command {
         #[arg(
             long,
             default_value_t = ComputeDevice::default(),
-            help = "Compute device (cpu, flex, cuda, cuda:<N>)"
+            help = DEVICE_HELP
         )]
         device: ComputeDevice,
         #[command(flatten)]
@@ -704,6 +716,21 @@ fn main() -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    const ACTIVE_GPU_ARG: &str = "metal";
+    #[cfg(not(target_os = "macos"))]
+    const ACTIVE_GPU_ARG: &str = "cuda";
+
+    #[cfg(target_os = "macos")]
+    const CUSTOM_GPU_ARG: &str = "metal";
+    #[cfg(not(target_os = "macos"))]
+    const CUSTOM_GPU_ARG: &str = "cuda:1";
+
+    #[cfg(target_os = "macos")]
+    const CUSTOM_GPU_DEVICE: ComputeDevice = ComputeDevice::Metal;
+    #[cfg(not(target_os = "macos"))]
+    const CUSTOM_GPU_DEVICE: ComputeDevice = ComputeDevice::Cuda(1);
+
     #[test]
     fn test_nn_ai_cli_parsing() {
         let nz = |n| NonZeroUsize::new(n).unwrap();
@@ -732,7 +759,7 @@ mod tests {
             nn_ai::DEFAULT_INFERENCE_BATCH_SIZE
         );
         assert_eq!(defaults.num_workers, None);
-        assert_eq!(defaults.device, ComputeDevice::Cuda(0));
+        assert_eq!(defaults.device, ComputeDevice::default());
         assert_eq!(
             parse_config(&["--device", "cpu"]).unwrap().device,
             ComputeDevice::Cpu
@@ -752,7 +779,7 @@ mod tests {
             "--num-workers",
             "8",
             "--device",
-            "cuda:1",
+            CUSTOM_GPU_ARG,
         ])
         .unwrap();
         assert_eq!(custom.playout_cap, nn_ai::PlayoutCap::fixed(nz(50)));
@@ -761,7 +788,7 @@ mod tests {
         assert_eq!(custom.replay_buffer_capacity.get(), 25_000);
         assert_eq!(custom.inference_batch_size.get(), 64);
         assert_eq!(custom.num_workers.map(NonZeroUsize::get), Some(8));
-        assert_eq!(custom.device, ComputeDevice::Cuda(1));
+        assert_eq!(custom.device, CUSTOM_GPU_DEVICE);
 
         let randomized_default_prob = parse_config(&["--fast-rollouts", "20"]).unwrap();
         assert_eq!(
@@ -849,7 +876,7 @@ mod tests {
         assert_eq!(defaults.exploration_factor, 1.0);
         assert_eq!(defaults.opening_plies, 4);
         assert_eq!(defaults.seed, None);
-        assert_eq!(defaults.device, ComputeDevice::Cuda(0));
+        assert_eq!(defaults.device, ComputeDevice::default());
         assert_eq!(
             defaults.inference_batch_size,
             nn_ai::DEFAULT_INFERENCE_BATCH_SIZE
@@ -868,7 +895,7 @@ mod tests {
             "--seed",
             "99",
             "--device",
-            "cuda:2",
+            CUSTOM_GPU_ARG,
             "--inference-batch-size",
             "64",
             "--num-workers",
@@ -880,7 +907,7 @@ mod tests {
         assert_eq!(custom.exploration_factor, 0.0);
         assert_eq!(custom.opening_plies, 0);
         assert_eq!(custom.seed, Some(99));
-        assert_eq!(custom.device, ComputeDevice::Cuda(2));
+        assert_eq!(custom.device, CUSTOM_GPU_DEVICE);
         assert_eq!(custom.inference_batch_size.get(), 64);
         assert_eq!(custom.num_workers.map(NonZeroUsize::get), Some(16));
 
@@ -950,12 +977,12 @@ mod tests {
             Cli::try_parse_from(["fairy", sub].into_iter().chain(extra.iter().copied()))
         };
 
-        // nn-ai: omitted flags stay None and device defaults to cuda:0.
+        // nn-ai: omitted flags stay None and device defaults to platform GPU.
         let Command::NnAi(args) = parse_sub("nn-ai", &[]).unwrap().command else {
             panic!("expected NnAi command");
         };
         assert_eq!(args.nn.to_overrides(), NNConfigOverrides::default());
-        assert_eq!(args.device, ComputeDevice::Cuda(0));
+        assert_eq!(args.device, ComputeDevice::default());
 
         // nn-ai: custom flags including --body-num-res-blocks 0 and --device.
         let Command::NnAi(args) = parse_sub(
@@ -972,7 +999,7 @@ mod tests {
                 "--policy-head-num-filters",
                 "16",
                 "--device",
-                "cuda",
+                ACTIVE_GPU_ARG,
             ],
         )
         .unwrap()
@@ -990,7 +1017,7 @@ mod tests {
                 policy_head_num_filters: Some(nz(16)),
             }
         );
-        assert_eq!(args.device, ComputeDevice::Cuda(0));
+        assert_eq!(args.device, ComputeDevice::default());
 
         // nn-ai: reject 0 for positive dims, negative values, and invalid --device values.
         for invalid in [
@@ -1011,13 +1038,13 @@ mod tests {
             );
         }
 
-        // nn-tablebase-policy: defaults device to cuda:0, accepts body + policy + device, rejects value-head.
+        // nn-tablebase-policy: defaults device to platform GPU, accepts body + policy + device, rejects value-head.
         let Command::NnTablebasePolicy { device, .. } =
             parse_sub("nn-tablebase-policy", &[]).unwrap().command
         else {
             panic!("expected NnTablebasePolicy command");
         };
-        assert_eq!(device, ComputeDevice::Cuda(0));
+        assert_eq!(device, ComputeDevice::default());
 
         let Command::NnTablebasePolicy {
             device,
@@ -1027,7 +1054,7 @@ mod tests {
             "nn-tablebase-policy",
             &[
                 "--device",
-                "cuda:1",
+                CUSTOM_GPU_ARG,
                 "--body-num-filters",
                 "48",
                 "--body-num-res-blocks",
@@ -1041,7 +1068,7 @@ mod tests {
         else {
             panic!("expected NnTablebasePolicy command");
         };
-        assert_eq!(device, ComputeDevice::Cuda(1));
+        assert_eq!(device, CUSTOM_GPU_DEVICE);
         assert_eq!(body.body_num_filters, Some(nz(48)));
         assert_eq!(body.body_num_res_blocks, Some(2));
         assert_eq!(policy_head.policy_head_num_filters, Some(nz(12)));
@@ -1057,13 +1084,13 @@ mod tests {
             );
         }
 
-        // nn-tablebase-value: defaults device to cuda:0, accepts body + value + device, rejects policy-head.
+        // nn-tablebase-value: defaults device to platform GPU, accepts body + value + device, rejects policy-head.
         let Command::NnTablebaseValue { device, .. } =
             parse_sub("nn-tablebase-value", &[]).unwrap().command
         else {
             panic!("expected NnTablebaseValue command");
         };
-        assert_eq!(device, ComputeDevice::Cuda(0));
+        assert_eq!(device, ComputeDevice::default());
 
         let Command::NnTablebaseValue {
             device,
@@ -1153,7 +1180,7 @@ mod tests {
                 "--exploration-factor",
                 "0.0",
                 "--device",
-                "cuda:1",
+                CUSTOM_GPU_ARG,
             ]),
             PlayArgs {
                 cpu: false,
@@ -1161,7 +1188,7 @@ mod tests {
                 side: Some(PlaySide::Black),
                 num_rollouts_per_state: Some(nz(25)),
                 exploration_factor: Some(0.0),
-                device: Some(ComputeDevice::Cuda(1)),
+                device: Some(CUSTOM_GPU_DEVICE),
             }
         );
 
@@ -1172,11 +1199,11 @@ mod tests {
             &["--side", "white"],
             &["--num-rollouts-per-state", "10"],
             &["--exploration-factor", "0.5"],
-            &["--device", "cuda"],
+            &["--device", ACTIVE_GPU_ARG],
             &["--device", "cpu"],
             &["--cpu", "--num-rollouts-per-state", "10"],
             &["--cpu", "--exploration-factor", "0.5"],
-            &["--cpu", "--device", "cuda"],
+            &["--cpu", "--device", ACTIVE_GPU_ARG],
             &["--cpu", "--device", "cpu"],
             &["--nn", "m.bpk", "--num-rollouts-per-state", "0"],
             &["--nn", "m.bpk", "--exploration-factor=-0.1"],
