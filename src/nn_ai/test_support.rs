@@ -5,7 +5,7 @@ use crate::coord::Coord;
 use crate::nn::{NNConfig, PolicyValueNet};
 use crate::piece::{Piece, Type};
 use crate::player::Player;
-use burn::store::{BurnpackStore, ModuleSnapshot};
+use burn::store::BurnpackStore;
 use burn::tensor::Device;
 use rand::{Rng, thread_rng};
 use rustc_hash::FxHashMap;
@@ -78,7 +78,7 @@ impl Drop for TempFileGuard {
 
 pub(super) fn save_raw_model(model: &PolicyValueNet, p: impl AsRef<Path>) {
     let mut raw_store = BurnpackStore::from_file(p.as_ref()).overwrite(true);
-    model.save_into(&mut raw_store).unwrap();
+    model.save_into_store(&mut raw_store).unwrap();
 }
 
 pub(super) struct TestSearch<const W: usize, const H: usize> {

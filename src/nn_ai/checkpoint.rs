@@ -1,5 +1,5 @@
 use crate::nn::{NNConfig, NNConfigOverrides, PolicyValueNet};
-use burn::store::{BurnpackStore, ModuleSnapshot};
+use burn::store::BurnpackStore;
 use burn::tensor::{DType, Device};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -35,13 +35,13 @@ pub(super) fn save_model(model: &PolicyValueNet, p: impl AsRef<Path>) {
     for (key, value) in model.config().to_metadata() {
         store = store.metadata(key, value);
     }
-    model.save_into(&mut store).unwrap();
+    model.save_into_store(&mut store).unwrap();
 }
 
 fn load_tensors_into(model: &mut PolicyValueNet, resolved_path: &Path) -> Result<(), String> {
     let mut store = BurnpackStore::from_file(resolved_path).auto_extension(false);
     let result = model
-        .load_from(&mut store)
+        .load_from_store(&mut store)
         .map_err(|err| format!("{err}"))?;
     if !result.unused.is_empty() {
         return Err(format!(

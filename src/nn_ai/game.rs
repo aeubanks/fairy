@@ -1,43 +1,17 @@
 use crate::board::{Board, BoardSquare, Move};
 use crate::coord::Coord;
 use crate::moves;
-use crate::piece::Type;
 use crate::player::Player;
-use derive_enum::EnumFrom;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::HashSet;
 
 pub(super) const MAX_DEPTH: usize = 200;
 
 pub(super) fn all_possible_moves_idx(width: i8, height: i8) -> FxHashMap<Move, usize> {
-    let offsets = {
-        let mut offsets = HashSet::new();
-        for ty in Type::all() {
-            if ty == Type::Pawn {
-                continue;
-            }
-            offsets.extend(ty.leaper_offsets());
-            offsets.extend(ty.rider_offsets());
-        }
-        offsets.into_iter().collect::<Vec<_>>()
-    };
-    let mut moves = HashSet::new();
-    for y in 0..height {
-        for x in 0..width {
-            let in_bounds = |c: Coord| c.x >= 0 && c.x < width && c.y >= 0 && c.y < height;
-            let from = Coord::new(x, y);
-            for &d in &offsets {
-                let mut try_to = d + from;
-                while in_bounds(try_to) {
-                    moves.insert(Move { from, to: try_to });
-                    try_to = try_to + d;
-                }
-            }
-        }
-    }
-    let mut v = moves.into_iter().collect::<Vec<_>>();
-    v.sort_by_key(|c| (c.from.x, c.from.y, c.to.x, c.to.y));
-    v.into_iter().enumerate().map(|(i, m)| (m, i)).collect()
+    moves::all_possible_moves(width, height)
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| (m, i))
+        .collect()
 }
 
 // Vertical reflection is self-inverse, mapping both canonical-to-actual and actual-to-canonical moves.
@@ -221,7 +195,7 @@ impl<const W: usize, const H: usize> GameState<W, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::piece::Piece;
+    use crate::piece::{Piece, Type};
 
     #[test]
     fn test_move_probabilities_masked_softmax() {

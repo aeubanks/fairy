@@ -1,14 +1,16 @@
+mod config;
+mod resnet;
+
+pub use config::{NNConfig, NNConfigOverrides};
+
+use self::resnet::ResNet;
 use crate::board::Board;
 use crate::piece::Type;
 use crate::player::Player;
 use burn::module::{Module, ModuleMapper, Param};
-use burn::nn::conv::{Conv2d, Conv2dConfig};
-use burn::nn::{BatchNorm, BatchNormConfig, Linear, LinearConfig, PaddingConfig2d};
-use burn::tensor::activation;
+use burn::store::{ApplyResult, ModuleSnapshot, ModuleStore};
 use burn::tensor::{DType, Device, FloatDType, Tensor, TensorCreationOptions, TensorData};
-use std::collections::BTreeMap;
 use std::fmt;
-use std::num::NonZeroUsize;
 use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,174 +102,6 @@ impl FromStr for ComputeDevice {
 const NUM_PLAYERS: usize = 2;
 const NUM_PIECE_TYPES: usize = 5;
 const NUM_PLANES: usize = NUM_PLAYERS * NUM_PIECE_TYPES;
-
-const META_BODY_NUM_FILTERS: &str = "fairy.body_num_filters";
-const META_BODY_NUM_RES_BLOCKS: &str = "fairy.body_num_res_blocks";
-const META_VALUE_HEAD_NUM_FILTERS: &str = "fairy.value_head_num_filters";
-const META_VALUE_HEAD_HIDDEN_LAYER_SIZE: &str = "fairy.value_head_hidden_layer_size";
-const META_POLICY_HEAD_NUM_FILTERS: &str = "fairy.policy_head_num_filters";
-
-const ALL_META_KEYS: [&str; 5] = [
-    META_BODY_NUM_FILTERS,
-    META_BODY_NUM_RES_BLOCKS,
-    META_VALUE_HEAD_NUM_FILTERS,
-    META_VALUE_HEAD_HIDDEN_LAYER_SIZE,
-    META_POLICY_HEAD_NUM_FILTERS,
-];
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct NNConfig {
-    pub body_num_filters: NonZeroUsize,
-    pub body_num_res_blocks: usize,
-    pub value_head_num_filters: NonZeroUsize,
-    pub value_head_hidden_layer_size: NonZeroUsize,
-    pub policy_head_num_filters: NonZeroUsize,
-}
-
-impl NNConfig {
-    pub const DEFAULT: Self = Self {
-        body_num_filters: NonZeroUsize::new(32).unwrap(),
-        body_num_res_blocks: 3,
-        value_head_num_filters: NonZeroUsize::new(4).unwrap(),
-        value_head_hidden_layer_size: NonZeroUsize::new(64).unwrap(),
-        policy_head_num_filters: NonZeroUsize::new(8).unwrap(),
-    };
-
-    pub(crate) fn to_metadata(self) -> [(&'static str, String); 5] {
-        [
-            (META_BODY_NUM_FILTERS, self.body_num_filters.to_string()),
-            (
-                META_BODY_NUM_RES_BLOCKS,
-                self.body_num_res_blocks.to_string(),
-            ),
-            (
-                META_VALUE_HEAD_NUM_FILTERS,
-                self.value_head_num_filters.to_string(),
-            ),
-            (
-                META_VALUE_HEAD_HIDDEN_LAYER_SIZE,
-                self.value_head_hidden_layer_size.to_string(),
-            ),
-            (
-                META_POLICY_HEAD_NUM_FILTERS,
-                self.policy_head_num_filters.to_string(),
-            ),
-        ]
-    }
-
-    pub(crate) fn from_metadata(metadata: &BTreeMap<String, String>) -> Result<Self, String> {
-        let missing: Vec<&str> = ALL_META_KEYS
-            .into_iter()
-            .filter(|k| !metadata.contains_key(*k))
-            .collect();
-        if missing.len() == ALL_META_KEYS.len() {
-            return Ok(Self::DEFAULT);
-        }
-        if !missing.is_empty() {
-            return Err(format!(
-                "incomplete NN architecture metadata; missing key(s): {}",
-                missing.join(", ")
-            ));
-        }
-
-        let parse_nz = |key: &str| -> Result<NonZeroUsize, String> {
-            let raw = &metadata[key];
-            raw.parse::<NonZeroUsize>()
-                .map_err(|e| format!("invalid metadata value for {key}={raw:?}: {e}"))
-        };
-        let parse_usize = |key: &str| -> Result<usize, String> {
-            let raw = &metadata[key];
-            raw.parse::<usize>()
-                .map_err(|e| format!("invalid metadata value for {key}={raw:?}: {e}"))
-        };
-
-        Ok(Self {
-            body_num_filters: parse_nz(META_BODY_NUM_FILTERS)?,
-            body_num_res_blocks: parse_usize(META_BODY_NUM_RES_BLOCKS)?,
-            value_head_num_filters: parse_nz(META_VALUE_HEAD_NUM_FILTERS)?,
-            value_head_hidden_layer_size: parse_nz(META_VALUE_HEAD_HIDDEN_LAYER_SIZE)?,
-            policy_head_num_filters: parse_nz(META_POLICY_HEAD_NUM_FILTERS)?,
-        })
-    }
-}
-
-impl Default for NNConfig {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct NNConfigOverrides {
-    pub body_num_filters: Option<NonZeroUsize>,
-    pub body_num_res_blocks: Option<usize>,
-    pub value_head_num_filters: Option<NonZeroUsize>,
-    pub value_head_hidden_layer_size: Option<NonZeroUsize>,
-    pub policy_head_num_filters: Option<NonZeroUsize>,
-}
-
-impl NNConfigOverrides {
-    pub(crate) fn resolve_default(self) -> NNConfig {
-        let d = NNConfig::DEFAULT;
-        NNConfig {
-            body_num_filters: self.body_num_filters.unwrap_or(d.body_num_filters),
-            body_num_res_blocks: self.body_num_res_blocks.unwrap_or(d.body_num_res_blocks),
-            value_head_num_filters: self
-                .value_head_num_filters
-                .unwrap_or(d.value_head_num_filters),
-            value_head_hidden_layer_size: self
-                .value_head_hidden_layer_size
-                .unwrap_or(d.value_head_hidden_layer_size),
-            policy_head_num_filters: self
-                .policy_head_num_filters
-                .unwrap_or(d.policy_head_num_filters),
-        }
-    }
-
-    pub(crate) fn validate_matches(self, expected: NNConfig) -> Result<(), String> {
-        let mut mismatches = Vec::new();
-        let mut check = |name: &str, cli: Option<usize>, ckpt: usize| {
-            if let Some(v) = cli {
-                if v != ckpt {
-                    mismatches.push(format!("{name}: CLI={v}, checkpoint={ckpt}"));
-                }
-            }
-        };
-        check(
-            "body_num_filters",
-            self.body_num_filters.map(NonZeroUsize::get),
-            expected.body_num_filters.get(),
-        );
-        check(
-            "body_num_res_blocks",
-            self.body_num_res_blocks,
-            expected.body_num_res_blocks,
-        );
-        check(
-            "value_head_num_filters",
-            self.value_head_num_filters.map(NonZeroUsize::get),
-            expected.value_head_num_filters.get(),
-        );
-        check(
-            "value_head_hidden_layer_size",
-            self.value_head_hidden_layer_size.map(NonZeroUsize::get),
-            expected.value_head_hidden_layer_size.get(),
-        );
-        check(
-            "policy_head_num_filters",
-            self.policy_head_num_filters.map(NonZeroUsize::get),
-            expected.policy_head_num_filters.get(),
-        );
-        if mismatches.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
-                "NN architecture CLI flags do not match checkpoint: {}",
-                mismatches.join(", ")
-            ))
-        }
-    }
-}
 
 fn piece_type_to_index(ty: Type) -> usize {
     use Type::*;
@@ -382,177 +216,6 @@ pub(crate) fn boards_to_tensor<'a, T: Board + 'a>(
     )
 }
 
-#[derive(Module, Debug)]
-struct ConvBn {
-    conv: Conv2d,
-    batch_norm: BatchNorm,
-}
-
-impl ConvBn {
-    fn new(
-        in_channels: usize,
-        out_channels: usize,
-        kernel_size: [usize; 2],
-        padding: PaddingConfig2d,
-        device: &Device,
-    ) -> Self {
-        let conv = Conv2dConfig::new([in_channels, out_channels], kernel_size)
-            .with_padding(padding)
-            .with_bias(false)
-            .init(device);
-        let batch_norm = BatchNormConfig::new(out_channels).init(device);
-        Self { conv, batch_norm }
-    }
-
-    fn forward(&self, xs: Tensor<4>) -> Tensor<4> {
-        self.batch_norm.forward(self.conv.forward(xs))
-    }
-}
-
-#[derive(Module, Debug)]
-struct ResBlock {
-    conv1: ConvBn,
-    conv2: ConvBn,
-}
-
-impl ResBlock {
-    fn new(channels: usize, device: &Device) -> Self {
-        let conv1 = ConvBn::new(
-            channels,
-            channels,
-            [3, 3],
-            PaddingConfig2d::Explicit(1, 1, 1, 1),
-            device,
-        );
-        let conv2 = ConvBn::new(
-            channels,
-            channels,
-            [3, 3],
-            PaddingConfig2d::Explicit(1, 1, 1, 1),
-            device,
-        );
-        Self { conv1, conv2 }
-    }
-
-    fn forward(&self, xs: Tensor<4>) -> Tensor<4> {
-        let x = activation::relu(self.conv1.forward(xs.clone()));
-        let x = self.conv2.forward(x);
-        activation::relu(x + xs)
-    }
-}
-
-#[derive(Module, Debug)]
-struct NNBody {
-    input_block: ConvBn,
-    res_blocks: Vec<ResBlock>,
-}
-
-impl NNBody {
-    fn new(config: NNConfig, device: &Device) -> Self {
-        let body_num_filters = config.body_num_filters.get();
-        let input_block = ConvBn::new(
-            NUM_PLANES,
-            body_num_filters,
-            [3, 3],
-            PaddingConfig2d::Explicit(1, 1, 1, 1),
-            device,
-        );
-        let res_blocks = (0..config.body_num_res_blocks)
-            .map(|_| ResBlock::new(body_num_filters, device))
-            .collect();
-        Self {
-            input_block,
-            res_blocks,
-        }
-    }
-
-    fn forward(&self, xs: Tensor<4>) -> Tensor<4> {
-        let mut x = activation::relu(self.input_block.forward(xs));
-        for block in &self.res_blocks {
-            x = block.forward(x);
-        }
-        x
-    }
-}
-
-#[derive(Module, Debug)]
-struct NNValueHead {
-    conv_block: ConvBn,
-    lin1: Linear,
-    lin2: Linear,
-}
-
-impl NNValueHead {
-    fn new(input_width: usize, input_height: usize, config: NNConfig, device: &Device) -> Self {
-        let value_head_num_filters = config.value_head_num_filters.get();
-        let value_head_hidden_layer_size = config.value_head_hidden_layer_size.get();
-        let conv_block = ConvBn::new(
-            config.body_num_filters.get(),
-            value_head_num_filters,
-            [1, 1],
-            PaddingConfig2d::Valid,
-            device,
-        );
-        let lin1 = LinearConfig::new(
-            value_head_num_filters * input_width * input_height,
-            value_head_hidden_layer_size,
-        )
-        .init(device);
-        let lin2 = LinearConfig::new(value_head_hidden_layer_size, 1).init(device);
-        Self {
-            conv_block,
-            lin1,
-            lin2,
-        }
-    }
-
-    fn forward(&self, xs: Tensor<4>) -> Tensor<1> {
-        let batch_size = xs.dims()[0];
-        let x = activation::relu(self.conv_block.forward(xs));
-        let x = x.flatten::<2>(1, 3);
-        let x = activation::relu(self.lin1.forward(x));
-        let x = activation::tanh(self.lin2.forward(x));
-        x.reshape([batch_size])
-    }
-}
-
-#[derive(Module, Debug)]
-struct NNPolicyHead {
-    conv_block: ConvBn,
-    lin: Linear,
-}
-
-impl NNPolicyHead {
-    fn new(
-        input_width: usize,
-        input_height: usize,
-        num_outputs: usize,
-        config: NNConfig,
-        device: &Device,
-    ) -> Self {
-        let policy_head_num_filters = config.policy_head_num_filters.get();
-        let conv_block = ConvBn::new(
-            config.body_num_filters.get(),
-            policy_head_num_filters,
-            [1, 1],
-            PaddingConfig2d::Valid,
-            device,
-        );
-        let lin = LinearConfig::new(
-            policy_head_num_filters * input_width * input_height,
-            num_outputs,
-        )
-        .init(device);
-        Self { conv_block, lin }
-    }
-
-    fn forward(&self, xs: Tensor<4>) -> Tensor<2> {
-        let x = activation::relu(self.conv_block.forward(xs));
-        let x = x.flatten::<2>(1, 3);
-        self.lin.forward(x)
-    }
-}
-
 struct CastFloat(FloatDType);
 
 impl ModuleMapper for CastFloat {
@@ -562,10 +225,13 @@ impl ModuleMapper for CastFloat {
 }
 
 #[derive(Module, Debug)]
+enum PolicyValueNetInner {
+    ResNet(ResNet),
+}
+
+#[derive(Module, Debug)]
 pub(crate) struct PolicyValueNet {
-    body: NNBody,
-    policy_head: NNPolicyHead,
-    value_head: NNValueHead,
+    inner: PolicyValueNetInner,
 }
 
 impl PolicyValueNet {
@@ -577,38 +243,26 @@ impl PolicyValueNet {
         device: &Device,
     ) -> Self {
         Self {
-            body: NNBody::new(config, device),
-            policy_head: NNPolicyHead::new(
+            inner: PolicyValueNetInner::ResNet(ResNet::new(
                 input_width,
                 input_height,
                 num_policy_outputs,
                 config,
                 device,
-            ),
-            value_head: NNValueHead::new(input_width, input_height, config, device),
+            )),
         }
     }
 
     pub(crate) fn config(&self) -> NNConfig {
-        NNConfig {
-            body_num_filters: NonZeroUsize::new(self.body.input_block.conv.weight.dims()[0])
-                .expect("body_num_filters must be non-zero"),
-            body_num_res_blocks: self.body.res_blocks.len(),
-            value_head_num_filters: NonZeroUsize::new(
-                self.value_head.conv_block.conv.weight.dims()[0],
-            )
-            .expect("value_head_num_filters must be non-zero"),
-            value_head_hidden_layer_size: NonZeroUsize::new(self.value_head.lin1.weight.dims()[1])
-                .expect("value_head_hidden_layer_size must be non-zero"),
-            policy_head_num_filters: NonZeroUsize::new(
-                self.policy_head.conv_block.conv.weight.dims()[0],
-            )
-            .expect("policy_head_num_filters must be non-zero"),
+        match &self.inner {
+            PolicyValueNetInner::ResNet(m) => m.config(),
         }
     }
 
     pub(crate) fn dtype(&self) -> DType {
-        self.body.input_block.conv.weight.dtype()
+        match &self.inner {
+            PolicyValueNetInner::ResNet(m) => m.dtype(),
+        }
     }
 
     pub(crate) fn to_inference(&self, dtype: FloatDType) -> Self {
@@ -620,11 +274,25 @@ impl PolicyValueNet {
         }
     }
 
+    pub(crate) fn save_into_store<S: ModuleStore>(&self, store: &mut S) -> Result<(), S::Error> {
+        match &self.inner {
+            PolicyValueNetInner::ResNet(m) => m.save_into(store),
+        }
+    }
+
+    pub(crate) fn load_from_store<S: ModuleStore>(
+        &mut self,
+        store: &mut S,
+    ) -> Result<ApplyResult, S::Error> {
+        match &mut self.inner {
+            PolicyValueNetInner::ResNet(m) => m.load_from(store),
+        }
+    }
+
     pub(crate) fn forward(&self, xs: Tensor<4>) -> (Tensor<2>, Tensor<1>) {
-        let bt = self.body.forward(xs);
-        let ps = self.policy_head.forward(bt.clone());
-        let vs = self.value_head.forward(bt);
-        (ps, vs)
+        match &self.inner {
+            PolicyValueNetInner::ResNet(m) => m.forward(xs),
+        }
     }
 
     pub(crate) fn forward_combined(&self, xs: Tensor<4>) -> Tensor<2> {
@@ -654,6 +322,8 @@ mod tests {
     use crate::coord::Coord;
     use crate::piece::Piece;
     use burn::module::ModuleVisitor;
+    use burn::store::BurnpackStore;
+    use std::num::NonZeroUsize;
 
     use super::*;
 
@@ -775,148 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn test_nn_config_metadata_codec() {
-        // Empty or Burn-only metadata falls back to default (3x32).
-        assert_eq!(
-            NNConfig::from_metadata(&BTreeMap::new()),
-            Ok(NNConfig::DEFAULT)
-        );
-        let burn_only = BTreeMap::from([
-            ("format".to_string(), "burnpack".to_string()),
-            ("producer".to_string(), "burn".to_string()),
-            ("version".to_string(), "0.22.1".to_string()),
-        ]);
-        assert_eq!(NNConfig::from_metadata(&burn_only), Ok(NNConfig::DEFAULT));
-
-        // Round-trip for custom configs including 0 res blocks.
-        for config in [
-            NNConfig::DEFAULT,
-            NNConfig {
-                body_num_filters: nz(16),
-                body_num_res_blocks: 0,
-                value_head_num_filters: nz(2),
-                value_head_hidden_layer_size: nz(19),
-                policy_head_num_filters: nz(5),
-            },
-            NNConfig {
-                body_num_filters: nz(64),
-                body_num_res_blocks: 7,
-                value_head_num_filters: nz(6),
-                value_head_hidden_layer_size: nz(96),
-                policy_head_num_filters: nz(12),
-            },
-        ] {
-            let mut map = burn_only.clone();
-            for (k, v) in config.to_metadata() {
-                map.insert(k.to_string(), v);
-            }
-            assert_eq!(NNConfig::from_metadata(&map), Ok(config));
-        }
-
-        // Partial metadata is rejected and lists missing keys.
-        let full_map: BTreeMap<String, String> = NNConfig::DEFAULT
-            .to_metadata()
-            .into_iter()
-            .map(|(k, v)| (k.to_string(), v))
-            .collect();
-        for missing_key in ALL_META_KEYS {
-            let mut partial = full_map.clone();
-            partial.remove(missing_key);
-            let err = NNConfig::from_metadata(&partial).unwrap_err();
-            assert!(
-                err.contains(missing_key),
-                "expected missing key {missing_key} in error: {err}"
-            );
-        }
-
-        // Zero for positive dims, negative values, and non-integers are rejected.
-        for positive_key in [
-            META_BODY_NUM_FILTERS,
-            META_VALUE_HEAD_NUM_FILTERS,
-            META_VALUE_HEAD_HIDDEN_LAYER_SIZE,
-            META_POLICY_HEAD_NUM_FILTERS,
-        ] {
-            for bad in ["0", "-1", "abc"] {
-                let mut invalid = full_map.clone();
-                invalid.insert(positive_key.to_string(), bad.to_string());
-                let err = NNConfig::from_metadata(&invalid).unwrap_err();
-                assert!(
-                    err.contains(positive_key) && err.contains(bad),
-                    "expected key {positive_key} and value {bad} in error: {err}"
-                );
-            }
-        }
-        for bad in ["-1", "three"] {
-            let mut invalid = full_map.clone();
-            invalid.insert(META_BODY_NUM_RES_BLOCKS.to_string(), bad.to_string());
-            let err = NNConfig::from_metadata(&invalid).unwrap_err();
-            assert!(
-                err.contains(META_BODY_NUM_RES_BLOCKS) && err.contains(bad),
-                "expected key {META_BODY_NUM_RES_BLOCKS} and value {bad} in error: {err}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_nn_config_overrides() {
-        assert_eq!(
-            NNConfigOverrides::default().resolve_default(),
-            NNConfig::DEFAULT
-        );
-
-        let partial = NNConfigOverrides {
-            body_num_filters: Some(nz(48)),
-            body_num_res_blocks: Some(0),
-            ..NNConfigOverrides::default()
-        };
-        let expected_partial = NNConfig {
-            body_num_filters: nz(48),
-            body_num_res_blocks: 0,
-            ..NNConfig::DEFAULT
-        };
-        assert_eq!(partial.resolve_default(), expected_partial);
-
-        let full = NNConfigOverrides {
-            body_num_filters: Some(nz(12)),
-            body_num_res_blocks: Some(5),
-            value_head_num_filters: Some(nz(3)),
-            value_head_hidden_layer_size: Some(nz(20)),
-            policy_head_num_filters: Some(nz(6)),
-        };
-        let expected_full = NNConfig {
-            body_num_filters: nz(12),
-            body_num_res_blocks: 5,
-            value_head_num_filters: nz(3),
-            value_head_hidden_layer_size: nz(20),
-            policy_head_num_filters: nz(6),
-        };
-        assert_eq!(full.resolve_default(), expected_full);
-
-        // validate_matches passes when empty or matching.
-        assert_eq!(
-            NNConfigOverrides::default().validate_matches(expected_full),
-            Ok(())
-        );
-        assert_eq!(full.validate_matches(expected_full), Ok(()));
-        assert_eq!(partial.validate_matches(expected_partial), Ok(()));
-
-        // validate_matches reports every mismatch with CLI and checkpoint values.
-        let err = full.validate_matches(NNConfig::DEFAULT).unwrap_err();
-        for expected_part in [
-            "body_num_filters: CLI=12, checkpoint=32",
-            "body_num_res_blocks: CLI=5, checkpoint=3",
-            "value_head_num_filters: CLI=3, checkpoint=4",
-            "value_head_hidden_layer_size: CLI=20, checkpoint=64",
-            "policy_head_num_filters: CLI=6, checkpoint=8",
-        ] {
-            assert!(
-                err.contains(expected_part),
-                "expected {expected_part:?} in error: {err}"
-            );
-        }
-    }
-
-    #[test]
     fn test_policy_value_net_custom_configs() {
         let dev = Device::flex();
         let boards = [presets::los_alamos(), Default::default()];
@@ -988,32 +516,34 @@ mod tests {
     }
 
     #[test]
-    fn test_res_block_inhibition_and_post_add_relu() {
+    fn test_resnet_burnpack_keys_unprefixed() {
         let dev = Device::flex();
-        let mut block = ResBlock::new(1, &dev);
+        let net = PolicyValueNet::new(3, 3, 10, NNConfig::DEFAULT, &dev);
 
-        let center_kernel = |w: f32| {
-            let mut k = [0.0f32; 9];
-            k[4] = w;
-            Param::from_tensor(Tensor::from_data(
-                TensorData::new(k.to_vec(), [1, 1, 3, 3]),
-                &dev,
-            ))
-        };
-        block.conv1.conv.weight = center_kernel(1.0);
-        block.conv2.conv.weight = center_kernel(-0.5);
-        block.conv2.batch_norm.beta =
-            Param::from_tensor(Tensor::from_data(TensorData::new(vec![-0.5f32], [1]), &dev));
+        let mut save_store = BurnpackStore::from_bytes(None);
+        net.save_into_store(&mut save_store).unwrap();
+        let bytes = save_store.get_bytes().unwrap();
 
-        let xs = Tensor::from_data(TensorData::new(vec![2.0f32, 0.5], [1, 1, 1, 2]), &dev);
-        let out = block.forward(xs).to_data().try_to_vec::<f32>().unwrap();
+        let reader = burn::store::burn_pack::Reader::from_bytes(bytes.clone()).unwrap();
+        let names = reader.tensor_names();
+        assert!(!names.is_empty());
+        for name in &names {
+            assert!(
+                name.starts_with("body.")
+                    || name.starts_with("policy_head.")
+                    || name.starts_with("value_head."),
+                "unexpected tensor key prefix in ResNet burnpack: {name}"
+            );
+        }
+        assert!(names.contains(&"body.input_block.conv.weight"));
+        assert!(names.contains(&"policy_head.lin.weight"));
+        assert!(names.contains(&"value_head.lin2.weight"));
 
-        assert_eq!(out.len(), 2);
-        // 2.0 + (-1.5) = 0.5: inhibited below input while remaining positive.
-        assert!(out[0] > 0.0 && out[0] < 2.0);
-        assert!((out[0] - 0.5).abs() < 1e-3);
-        // 0.5 + (-0.75) = -0.25 -> clamped to 0.0 by post-add ReLU.
-        assert_eq!(out[1], 0.0);
+        let mut loaded = PolicyValueNet::new(3, 3, 10, NNConfig::DEFAULT, &dev);
+        let mut load_store = BurnpackStore::from_bytes(Some(bytes));
+        let apply = loaded.load_from_store(&mut load_store).unwrap();
+        assert!(apply.unused.is_empty());
+        assert!(apply.missing.is_empty());
     }
 
     #[test]
@@ -1137,8 +667,10 @@ mod tests {
 
         let bf16 = fp32.to_inference(FloatDType::BF16);
         assert_eq!(bf16.dtype(), DType::BF16);
+        let PolicyValueNetInner::ResNet(bf16_resnet) = &bf16.inner;
         assert_eq!(
-            bf16.body
+            bf16_resnet
+                .body
                 .input_block
                 .batch_norm
                 .running_mean
@@ -1147,7 +679,13 @@ mod tests {
             DType::BF16
         );
         assert_eq!(
-            bf16.body.input_block.batch_norm.running_var.value().dtype(),
+            bf16_resnet
+                .body
+                .input_block
+                .batch_norm
+                .running_var
+                .value()
+                .dtype(),
             DType::BF16
         );
 
