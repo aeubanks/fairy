@@ -2,7 +2,7 @@ use super::game::{BoardState, all_possible_moves_idx};
 use super::mcts::{MctsSearch, PlayoutCap, SearchConfig};
 use crate::board::{Board, BoardSquare, Move};
 use crate::coord::Coord;
-use crate::nn::{NNConfig, PolicyValueNet};
+use crate::nn::{NNConfig, PolicyValueNet, ResNetConfig};
 use crate::piece::{Piece, Type};
 use crate::player::Player;
 use burn::store::BurnpackStore;
@@ -17,13 +17,13 @@ pub(super) fn nz(n: usize) -> NonZeroUsize {
 }
 
 pub(super) fn tiny_nn_config(filters: usize, res_blocks: usize) -> NNConfig {
-    NNConfig {
+    NNConfig::ResNet(ResNetConfig {
         body_num_filters: nz(filters),
         body_num_res_blocks: res_blocks,
         value_head_num_filters: nz(2),
         value_head_hidden_layer_size: nz(filters),
         policy_head_num_filters: nz(2 + res_blocks * 2),
-    }
+    })
 }
 
 pub(super) fn forced_cycle_state() -> BoardState<1, 6> {

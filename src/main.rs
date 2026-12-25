@@ -2,7 +2,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use fairy::board::{Board, Move, presets};
 use fairy::coord::Coord;
 use fairy::moves::all_legal_moves;
-use fairy::nn::{ComputeDevice, NNConfigOverrides};
+use fairy::nn::{ComputeDevice, NNConfigOverrides, ResNetConfigOverrides};
 use fairy::nn_ai::{self, DrawReason, GameState, GameTermination, NnMove, NnPlayer};
 use fairy::piece::{Type::*, *};
 use fairy::player::{Player, Player::*};
@@ -302,12 +302,17 @@ struct NnArgs {
 
 impl NnArgs {
     fn to_overrides(&self) -> NNConfigOverrides {
-        NNConfigOverrides {
+        let resnet = ResNetConfigOverrides {
             body_num_filters: self.body_num_filters,
             body_num_res_blocks: self.body_num_res_blocks,
             value_head_num_filters: self.value_head_num_filters,
             value_head_hidden_layer_size: self.value_head_hidden_layer_size,
             policy_head_num_filters: self.policy_head_num_filters,
+        };
+        if resnet.is_empty() {
+            NNConfigOverrides::Unspecified
+        } else {
+            NNConfigOverrides::ResNet(resnet)
         }
     }
 }
@@ -863,13 +868,13 @@ mod tests {
         };
         assert_eq!(
             args.nn.to_overrides(),
-            NNConfigOverrides {
+            NNConfigOverrides::ResNet(ResNetConfigOverrides {
                 body_num_filters: Some(nz(64)),
                 body_num_res_blocks: Some(0),
                 value_head_num_filters: Some(nz(2)),
                 value_head_hidden_layer_size: Some(nz(128)),
                 policy_head_num_filters: Some(nz(16)),
-            }
+            })
         );
         assert_eq!(args.device, ComputeDevice::default());
 

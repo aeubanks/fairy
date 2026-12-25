@@ -1,4 +1,5 @@
-use super::{NNConfig, NUM_PLANES};
+use super::NUM_PLANES;
+use super::config::ResNetConfig;
 use burn::module::Module;
 use burn::nn::conv::{Conv2d, Conv2dConfig};
 use burn::nn::{BatchNorm, BatchNormConfig, Linear, LinearConfig, PaddingConfig2d};
@@ -72,7 +73,7 @@ pub(super) struct NNBody {
 }
 
 impl NNBody {
-    fn new(config: NNConfig, device: &Device) -> Self {
+    fn new(config: ResNetConfig, device: &Device) -> Self {
         let body_num_filters = config.body_num_filters.get();
         let input_block = ConvBn::new(
             NUM_PLANES,
@@ -107,7 +108,7 @@ struct NNValueHead {
 }
 
 impl NNValueHead {
-    fn new(input_width: usize, input_height: usize, config: NNConfig, device: &Device) -> Self {
+    fn new(input_width: usize, input_height: usize, config: ResNetConfig, device: &Device) -> Self {
         let value_head_num_filters = config.value_head_num_filters.get();
         let value_head_hidden_layer_size = config.value_head_hidden_layer_size.get();
         let conv_block = ConvBn::new(
@@ -151,7 +152,7 @@ impl NNPolicyHead {
         input_width: usize,
         input_height: usize,
         num_outputs: usize,
-        config: NNConfig,
+        config: ResNetConfig,
         device: &Device,
     ) -> Self {
         let policy_head_num_filters = config.policy_head_num_filters.get();
@@ -189,7 +190,7 @@ impl ResNet {
         input_width: usize,
         input_height: usize,
         num_policy_outputs: usize,
-        config: NNConfig,
+        config: ResNetConfig,
         device: &Device,
     ) -> Self {
         Self {
@@ -205,8 +206,8 @@ impl ResNet {
         }
     }
 
-    pub(super) fn config(&self) -> NNConfig {
-        NNConfig {
+    pub(super) fn config(&self) -> ResNetConfig {
+        ResNetConfig {
             body_num_filters: NonZeroUsize::new(self.body.input_block.conv.weight.dims()[0])
                 .expect("body_num_filters must be non-zero"),
             body_num_res_blocks: self.body.res_blocks.len(),

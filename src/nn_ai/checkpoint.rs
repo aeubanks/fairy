@@ -97,7 +97,7 @@ pub(super) fn resolve_train_nn_config(
     overrides: NNConfigOverrides,
 ) -> Result<NNConfig, String> {
     match load_vars_path {
-        None => Ok(overrides.resolve_default()),
+        None => overrides.resolve_default(),
         Some(path) => {
             let ckpt = read_model_config(&resolve_burnpack_path(path))?;
             overrides.validate_matches(ckpt)?;
@@ -124,6 +124,7 @@ mod tests {
     use super::*;
     use crate::board::{Board, BoardSquare};
     use crate::coord::Coord;
+    use crate::nn::{ResNetConfig, ResNetConfigOverrides};
     use crate::nn_ai::game::{BoardState, all_possible_moves_idx};
     use crate::nn_ai::mcts::{MctsSearch, SearchConfig};
     use crate::nn_ai::test_support::{TempFileGuard, TestSearch, nz, save_raw_model};
@@ -165,20 +166,20 @@ mod tests {
         let moves_idx = all_possible_moves_idx(3, 3);
         let num_moves = moves_idx.len();
 
-        let zero_block_config = NNConfig {
+        let zero_block_config = NNConfig::ResNet(ResNetConfig {
             body_num_filters: nz(12),
             body_num_res_blocks: 0,
             value_head_num_filters: nz(2),
             value_head_hidden_layer_size: nz(17),
             policy_head_num_filters: nz(5),
-        };
-        let custom_config = NNConfig {
+        });
+        let custom_config = NNConfig::ResNet(ResNetConfig {
             body_num_filters: nz(16),
             body_num_res_blocks: 2,
             value_head_num_filters: nz(3),
             value_head_hidden_layer_size: nz(24),
             policy_head_num_filters: nz(6),
-        };
+        });
 
         // Round-trip custom architectures (including 0 res blocks and extensionless path).
         for (config, use_no_ext) in [(zero_block_config, false), (custom_config, true)] {
@@ -252,10 +253,10 @@ mod tests {
 
         // Raw .bpk with extra res blocks (no metadata -> falls back to 3 blocks) is rejected by
         // load_tensors_into because res_blocks 3..5 remain unused instead of being silently dropped.
-        let deeper_config = NNConfig {
+        let deeper_config = NNConfig::ResNet(ResNetConfig {
             body_num_res_blocks: 5,
-            ..NNConfig::DEFAULT
-        };
+            ..ResNetConfig::DEFAULT
+        });
         let deeper_model = PolicyValueNet::new(3, 3, num_moves, deeper_config, &device);
         let extra_tensors_guard = TempFileGuard::new_bpk("extra_unused_tensors");
         save_raw_model(&deeper_model, &extra_tensors_guard);
@@ -277,14 +278,14 @@ mod tests {
             resolve_train_nn_config(None, NNConfigOverrides::default()),
             Ok(NNConfig::DEFAULT)
         );
-        let custom_overrides = NNConfigOverrides {
+        let custom_overrides = NNConfigOverrides::ResNet(ResNetConfigOverrides {
             body_num_filters: Some(nz(16)),
             body_num_res_blocks: Some(1),
             value_head_num_filters: Some(nz(2)),
             value_head_hidden_layer_size: Some(nz(18)),
             policy_head_num_filters: Some(nz(4)),
-        };
-        let custom_config = custom_overrides.resolve_default();
+        });
+        let custom_config = custom_overrides.resolve_default().unwrap();
         assert_eq!(
             resolve_train_nn_config(None, custom_overrides),
             Ok(custom_config)
@@ -305,10 +306,10 @@ mod tests {
                 resolve_train_nn_config(Some(path), custom_overrides),
                 Ok(custom_config)
             );
-            let conflicting = NNConfigOverrides {
+            let conflicting = NNConfigOverrides::ResNet(ResNetConfigOverrides {
                 body_num_filters: Some(nz(32)),
-                ..NNConfigOverrides::default()
-            };
+                ..ResNetConfigOverrides::default()
+            });
             let err = resolve_train_nn_config(Some(path), conflicting).unwrap_err();
             assert!(
                 err.contains("body_num_filters: CLI=32, checkpoint=16"),
@@ -326,10 +327,10 @@ mod tests {
         );
         let err = resolve_train_nn_config(
             Some(pre_meta_guard.as_ref()),
-            NNConfigOverrides {
+            NNConfigOverrides::ResNet(ResNetConfigOverrides {
                 body_num_res_blocks: Some(0),
-                ..NNConfigOverrides::default()
-            },
+                ..ResNetConfigOverrides::default()
+            }),
         )
         .unwrap_err();
         assert!(

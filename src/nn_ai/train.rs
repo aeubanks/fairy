@@ -982,6 +982,7 @@ mod tests {
     use crate::board::{Board, BoardSquare};
     use crate::coord::Coord;
     use crate::moves;
+    use crate::nn::ResNetConfig;
     use crate::nn_ai::checkpoint::try_load_model;
     use crate::nn_ai::eval::{MatchStats, eval_match};
     use crate::nn_ai::game::{GameState, move_probabilities};
@@ -1761,13 +1762,13 @@ mod tests {
         };
         assert_eq!(inference_dtype(&gpu_dev), expected_dtype);
         let state = opposing_kings_state::<1, 2>();
-        let cfg = NNConfig {
+        let cfg = NNConfig::ResNet(ResNetConfig {
             body_num_filters: nz(1),
             body_num_res_blocks: 0,
             value_head_num_filters: nz(1),
             value_head_hidden_layer_size: nz(1),
             policy_head_num_filters: nz(1),
-        };
+        });
         let moves_idx = all_possible_moves_idx(1, 2);
         let num_moves = moves_idx.len();
 

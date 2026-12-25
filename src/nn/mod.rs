@@ -1,10 +1,16 @@
 mod config;
 mod resnet;
+mod transformer;
 
-pub use config::{NNConfig, NNConfigOverrides};
+pub use config::{
+    NNConfig, NNConfigOverrides, ResNetConfig, ResNetConfigOverrides, TransformerConfig,
+    TransformerConfigOverrides,
+};
 
 use self::resnet::ResNet;
+use self::transformer::Transformer;
 use crate::board::Board;
+use crate::moves;
 use crate::piece::Type;
 use crate::player::Player;
 use burn::module::{Module, ModuleMapper, Param};
@@ -227,6 +233,7 @@ impl ModuleMapper for CastFloat {
 #[derive(Module, Debug)]
 enum PolicyValueNetInner {
     ResNet(ResNet),
+    Transformer(Transformer),
 }
 
 #[derive(Module, Debug)]
@@ -242,26 +249,43 @@ impl PolicyValueNet {
         config: NNConfig,
         device: &Device,
     ) -> Self {
-        Self {
-            inner: PolicyValueNetInner::ResNet(ResNet::new(
+        let inner = match config {
+            NNConfig::ResNet(cfg) => PolicyValueNetInner::ResNet(ResNet::new(
                 input_width,
                 input_height,
                 num_policy_outputs,
-                config,
+                cfg,
                 device,
             )),
-        }
+            NNConfig::Transformer(cfg) => {
+                let width_i8 = i8::try_from(input_width).unwrap_or_else(|_| {
+                    panic!("board width {input_width} exceeds i8::MAX ({})", i8::MAX)
+                });
+                let height_i8 = i8::try_from(input_height).unwrap_or_else(|_| {
+                    panic!("board height {input_height} exceeds i8::MAX ({})", i8::MAX)
+                });
+                let expected_moves = moves::all_possible_moves(width_i8, height_i8).len();
+                assert_eq!(
+                    num_policy_outputs, expected_moves,
+                    "Transformer policy outputs for {input_width}x{input_height} must match all_possible_moves ({expected_moves}), got {num_policy_outputs}"
+                );
+                PolicyValueNetInner::Transformer(Transformer::new(cfg, device))
+            }
+        };
+        Self { inner }
     }
 
     pub(crate) fn config(&self) -> NNConfig {
         match &self.inner {
-            PolicyValueNetInner::ResNet(m) => m.config(),
+            PolicyValueNetInner::ResNet(m) => NNConfig::ResNet(m.config()),
+            PolicyValueNetInner::Transformer(m) => NNConfig::Transformer(m.config()),
         }
     }
 
     pub(crate) fn dtype(&self) -> DType {
         match &self.inner {
             PolicyValueNetInner::ResNet(m) => m.dtype(),
+            PolicyValueNetInner::Transformer(m) => m.dtype(),
         }
     }
 
@@ -277,6 +301,7 @@ impl PolicyValueNet {
     pub(crate) fn save_into_store<S: ModuleStore>(&self, store: &mut S) -> Result<(), S::Error> {
         match &self.inner {
             PolicyValueNetInner::ResNet(m) => m.save_into(store),
+            PolicyValueNetInner::Transformer(m) => m.save_into(store),
         }
     }
 
@@ -286,12 +311,14 @@ impl PolicyValueNet {
     ) -> Result<ApplyResult, S::Error> {
         match &mut self.inner {
             PolicyValueNetInner::ResNet(m) => m.load_from(store),
+            PolicyValueNetInner::Transformer(m) => m.load_from(store),
         }
     }
 
     pub(crate) fn forward(&self, xs: Tensor<4>) -> (Tensor<2>, Tensor<1>) {
         match &self.inner {
             PolicyValueNetInner::ResNet(m) => m.forward(xs),
+            PolicyValueNetInner::Transformer(m) => m.forward(xs),
         }
     }
 
@@ -454,20 +481,20 @@ mod tests {
         // Choose distinct dims with value_head_hidden_layer_size != value_head_num_filters * w * h
         // (here 2 * 36 = 72 != 19 and 3 * 36 = 108 != 23) to verify Linear weight dim extraction.
         let configs = [
-            NNConfig {
+            NNConfig::ResNet(ResNetConfig {
                 body_num_filters: nz(11),
                 body_num_res_blocks: 0,
                 value_head_num_filters: nz(2),
                 value_head_hidden_layer_size: nz(19),
                 policy_head_num_filters: nz(5),
-            },
-            NNConfig {
+            }),
+            NNConfig::ResNet(ResNetConfig {
                 body_num_filters: nz(13),
                 body_num_res_blocks: 2,
                 value_head_num_filters: nz(3),
                 value_head_hidden_layer_size: nz(23),
                 policy_head_num_filters: nz(7),
-            },
+            }),
         ];
 
         for config in configs {
@@ -650,13 +677,13 @@ mod tests {
         let dev = Device::flex();
         assert_eq!(inference_dtype(&dev), FloatDType::BF16);
 
-        let cfg = NNConfig {
+        let cfg = NNConfig::ResNet(ResNetConfig {
             body_num_filters: nz(8),
             body_num_res_blocks: 1,
             value_head_num_filters: nz(2),
             value_head_hidden_layer_size: nz(8),
             policy_head_num_filters: nz(4),
-        };
+        });
         let num_moves = 13;
         let fp32 = PolicyValueNet::new(6, 6, num_moves, cfg, &dev);
         // Clone shares RunningState Arc<Mutex<_>> with `fp32`; casting must isolate via `valid()`.
@@ -667,7 +694,9 @@ mod tests {
 
         let bf16 = fp32.to_inference(FloatDType::BF16);
         assert_eq!(bf16.dtype(), DType::BF16);
-        let PolicyValueNetInner::ResNet(bf16_resnet) = &bf16.inner;
+        let PolicyValueNetInner::ResNet(bf16_resnet) = &bf16.inner else {
+            panic!("expected ResNet variant");
+        };
         assert_eq!(
             bf16_resnet
                 .body

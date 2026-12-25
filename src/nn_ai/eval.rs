@@ -539,7 +539,7 @@ mod tests {
     use super::*;
     use crate::board::BoardSquare;
     use crate::coord::Coord;
-    use crate::nn::NNConfig;
+    use crate::nn::{NNConfig, ResNetConfig};
     use crate::nn_ai::checkpoint::save_model;
     use crate::nn_ai::mcts::PlayoutCap;
     use crate::nn_ai::test_support::{
@@ -853,13 +853,13 @@ mod tests {
         save_raw_model(&ts_a.model, &guard_a);
 
         // Model B: smaller custom architecture saved with metadata.
-        let config_b = NNConfig {
+        let config_b = NNConfig::ResNet(ResNetConfig {
             body_num_filters: nz(10),
             body_num_res_blocks: 1,
             value_head_num_filters: nz(2),
             value_head_hidden_layer_size: nz(16),
             policy_head_num_filters: nz(4),
-        };
+        });
         let ts_b = TestSearch::<3, 3>::with_config(config_b);
         let guard_b = TempFileGuard::new_bpk("mixed_match_b");
         save_model(&ts_b.model, &guard_b);
@@ -897,13 +897,13 @@ mod tests {
         let device = Device::flex();
         let moves_idx = all_possible_moves_idx(3, 3);
         let num_moves = moves_idx.len();
-        let tiny_config = NNConfig {
+        let tiny_config = NNConfig::ResNet(ResNetConfig {
             body_num_filters: nz(8),
             body_num_res_blocks: 1,
             value_head_num_filters: nz(2),
             value_head_hidden_layer_size: nz(8),
             policy_head_num_filters: nz(4),
-        };
+        });
         let model_a = PolicyValueNet::new(3, 3, num_moves, tiny_config, &device);
         let model_b = PolicyValueNet::new(3, 3, num_moves, tiny_config, &device);
         let search_config = SearchConfig {
@@ -1007,13 +1007,13 @@ mod tests {
         let device = Device::flex();
         let moves_idx = all_possible_moves_idx(3, 3);
         let num_moves = moves_idx.len();
-        let tiny_config = NNConfig {
+        let tiny_config = NNConfig::ResNet(ResNetConfig {
             body_num_filters: nz(4),
             body_num_res_blocks: 0,
             value_head_num_filters: nz(2),
             value_head_hidden_layer_size: nz(4),
             policy_head_num_filters: nz(2),
-        };
+        });
         let model = PolicyValueNet::new(3, 3, num_moves, tiny_config, &device);
         let search_config = SearchConfig {
             all_possible_moves_idx: &moves_idx,

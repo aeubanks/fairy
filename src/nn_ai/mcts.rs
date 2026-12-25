@@ -656,6 +656,7 @@ mod tests {
     use crate::board::{Board, BoardSquare, presets};
     use crate::coord::Coord;
     use crate::moves;
+    use crate::nn::ResNetConfig;
     use crate::nn_ai::checkpoint::save_model;
     use crate::nn_ai::game::{DrawReason, GameTermination, MAX_DEPTH};
     use crate::nn_ai::test_support::{
@@ -1482,13 +1483,13 @@ mod tests {
         assert_eq!(mv.total_visits, 4);
 
         // Custom non-default NNConfig with 0 res blocks loads via both .bpk and extensionless paths.
-        let custom_config = NNConfig {
+        let custom_config = NNConfig::ResNet(ResNetConfig {
             body_num_filters: nz(10),
             body_num_res_blocks: 0,
             value_head_num_filters: nz(2),
             value_head_hidden_layer_size: nz(12),
             policy_head_num_filters: nz(4),
-        };
+        });
         let custom_ts = TestSearch::<3, 3>::with_config(custom_config);
         let custom_guard = TempFileGuard::new_bpk("nn_player_custom");
         save_model(&custom_ts.model, &custom_guard);
@@ -1522,13 +1523,13 @@ mod tests {
 
     #[test]
     fn test_nn_player_select_move_and_game_state() {
-        let tiny_config = NNConfig {
+        let tiny_config = NNConfig::ResNet(ResNetConfig {
             body_num_filters: nz(4),
             body_num_res_blocks: 0,
             value_head_num_filters: nz(2),
             value_head_hidden_layer_size: nz(4),
             policy_head_num_filters: nz(2),
-        };
+        });
         let board_3x3 = BoardSquare::<3, 3>::with_pieces(&[
             (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
             (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
