@@ -22,6 +22,8 @@ burn = { version = "0.22.1", default-features = false, features = ["std", "optim
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 perf-event = "0.4"
 
 [[bench]]
