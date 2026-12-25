@@ -207,7 +207,7 @@ pub struct NNConfigOverrides {
 }
 
 impl NNConfigOverrides {
-    pub fn resolve_default(self) -> NNConfig {
+    pub(crate) fn resolve_default(self) -> NNConfig {
         let d = NNConfig::DEFAULT;
         NNConfig {
             body_num_filters: self.body_num_filters.unwrap_or(d.body_num_filters),
@@ -224,7 +224,7 @@ impl NNConfigOverrides {
         }
     }
 
-    pub fn validate_matches(self, expected: NNConfig) -> Result<(), String> {
+    pub(crate) fn validate_matches(self, expected: NNConfig) -> Result<(), String> {
         let mut mismatches = Vec::new();
         let mut check = |name: &str, cli: Option<usize>, ckpt: usize| {
             if let Some(v) = cli {
@@ -442,13 +442,13 @@ impl ResBlock {
 }
 
 #[derive(Module, Debug)]
-pub(crate) struct NNBody {
+struct NNBody {
     input_block: ConvBn,
     res_blocks: Vec<ResBlock>,
 }
 
 impl NNBody {
-    pub(crate) fn new(config: NNConfig, device: &Device) -> Self {
+    fn new(config: NNConfig, device: &Device) -> Self {
         let body_num_filters = config.body_num_filters.get();
         let input_block = ConvBn::new(
             NUM_PLANES,
@@ -466,7 +466,7 @@ impl NNBody {
         }
     }
 
-    pub(crate) fn forward(&self, xs: Tensor<4>) -> Tensor<4> {
+    fn forward(&self, xs: Tensor<4>) -> Tensor<4> {
         let mut x = activation::relu(self.input_block.forward(xs));
         for block in &self.res_blocks {
             x = block.forward(x);
@@ -476,19 +476,14 @@ impl NNBody {
 }
 
 #[derive(Module, Debug)]
-pub(crate) struct NNValueHead {
+struct NNValueHead {
     conv_block: ConvBn,
     lin1: Linear,
     lin2: Linear,
 }
 
 impl NNValueHead {
-    pub(crate) fn new(
-        input_width: usize,
-        input_height: usize,
-        config: NNConfig,
-        device: &Device,
-    ) -> Self {
+    fn new(input_width: usize, input_height: usize, config: NNConfig, device: &Device) -> Self {
         let value_head_num_filters = config.value_head_num_filters.get();
         let value_head_hidden_layer_size = config.value_head_hidden_layer_size.get();
         let conv_block = ConvBn::new(
@@ -511,7 +506,7 @@ impl NNValueHead {
         }
     }
 
-    pub(crate) fn forward(&self, xs: Tensor<4>) -> Tensor<1> {
+    fn forward(&self, xs: Tensor<4>) -> Tensor<1> {
         let batch_size = xs.dims()[0];
         let x = activation::relu(self.conv_block.forward(xs));
         let x = x.flatten::<2>(1, 3);
@@ -522,13 +517,13 @@ impl NNValueHead {
 }
 
 #[derive(Module, Debug)]
-pub(crate) struct NNPolicyHead {
+struct NNPolicyHead {
     conv_block: ConvBn,
     lin: Linear,
 }
 
 impl NNPolicyHead {
-    pub(crate) fn new(
+    fn new(
         input_width: usize,
         input_height: usize,
         num_outputs: usize,
@@ -551,7 +546,7 @@ impl NNPolicyHead {
         Self { conv_block, lin }
     }
 
-    pub(crate) fn forward(&self, xs: Tensor<4>) -> Tensor<2> {
+    fn forward(&self, xs: Tensor<4>) -> Tensor<2> {
         let x = activation::relu(self.conv_block.forward(xs));
         let x = x.flatten::<2>(1, 3);
         self.lin.forward(x)

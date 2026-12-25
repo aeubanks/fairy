@@ -3,12 +3,11 @@ use fairy::board::{Board, Move, presets};
 use fairy::coord::Coord;
 use fairy::moves::all_legal_moves;
 use fairy::nn::{ComputeDevice, NNConfigOverrides};
-use fairy::nn_ai::{DrawReason, GameState, GameTermination, NnMove, NnPlayer};
+use fairy::nn_ai::{self, DrawReason, GameState, GameTermination, NnMove, NnPlayer};
 use fairy::piece::{Type::*, *};
 use fairy::player::{Player, Player::*};
 use fairy::tablebase::{PieceSet, generate_tablebase, generate_tablebase_parallel};
 use fairy::timer::Timer;
-use fairy::{nn_ai, nn_tablebase};
 use log::info;
 use std::env;
 use std::fs;
@@ -279,7 +278,7 @@ fn parse_full_search_prob(s: &str) -> Result<f64, String> {
 }
 
 #[derive(Args, Debug, Default)]
-struct NnBodyArgs {
+struct NnArgs {
     #[arg(
         long,
         help = "Number of convolutional filters in the NN body [default: 32]"
@@ -287,10 +286,6 @@ struct NnBodyArgs {
     body_num_filters: Option<NonZeroUsize>,
     #[arg(long, help = "Number of residual blocks in the NN body [default: 3]")]
     body_num_res_blocks: Option<usize>,
-}
-
-#[derive(Args, Debug, Default)]
-struct NnValueHeadArgs {
     #[arg(
         long,
         help = "Number of convolutional filters in the NN value head [default: 4]"
@@ -298,10 +293,6 @@ struct NnValueHeadArgs {
     value_head_num_filters: Option<NonZeroUsize>,
     #[arg(long, help = "Hidden layer size in the NN value head [default: 64]")]
     value_head_hidden_layer_size: Option<NonZeroUsize>,
-}
-
-#[derive(Args, Debug, Default)]
-struct NnPolicyHeadArgs {
     #[arg(
         long,
         help = "Number of convolutional filters in the NN policy head [default: 8]"
@@ -309,24 +300,14 @@ struct NnPolicyHeadArgs {
     policy_head_num_filters: Option<NonZeroUsize>,
 }
 
-#[derive(Args, Debug, Default)]
-struct NnArgs {
-    #[command(flatten)]
-    body: NnBodyArgs,
-    #[command(flatten)]
-    value_head: NnValueHeadArgs,
-    #[command(flatten)]
-    policy_head: NnPolicyHeadArgs,
-}
-
 impl NnArgs {
     fn to_overrides(&self) -> NNConfigOverrides {
         NNConfigOverrides {
-            body_num_filters: self.body.body_num_filters,
-            body_num_res_blocks: self.body.body_num_res_blocks,
-            value_head_num_filters: self.value_head.value_head_num_filters,
-            value_head_hidden_layer_size: self.value_head.value_head_hidden_layer_size,
-            policy_head_num_filters: self.policy_head.policy_head_num_filters,
+            body_num_filters: self.body_num_filters,
+            body_num_res_blocks: self.body_num_res_blocks,
+            value_head_num_filters: self.value_head_num_filters,
+            value_head_hidden_layer_size: self.value_head_hidden_layer_size,
+            policy_head_num_filters: self.policy_head_num_filters,
         }
     }
 }
@@ -564,30 +545,6 @@ enum Command {
         parallel: Option<usize>,
     },
     Perft,
-    NnTablebasePolicy {
-        #[arg(
-            long,
-            default_value_t = ComputeDevice::default(),
-            help = DEVICE_HELP
-        )]
-        device: ComputeDevice,
-        #[command(flatten)]
-        body: NnBodyArgs,
-        #[command(flatten)]
-        policy_head: NnPolicyHeadArgs,
-    },
-    NnTablebaseValue {
-        #[arg(
-            long,
-            default_value_t = ComputeDevice::default(),
-            help = DEVICE_HELP
-        )]
-        device: ComputeDevice,
-        #[command(flatten)]
-        body: NnBodyArgs,
-        #[command(flatten)]
-        value_head: NnValueHeadArgs,
-    },
     NnAi(NnAiArgs),
     NnMatch(NnMatchArgs),
     Play(PlayArgs),
@@ -604,35 +561,6 @@ fn main() -> std::io::Result<()> {
             parallel,
         } => tablebase::<6, 6>(parallel, num_pieces),
         Perft => run_perft(),
-        NnTablebasePolicy {
-            device,
-            body,
-            policy_head,
-        } => {
-            let nn_config = NNConfigOverrides {
-                body_num_filters: body.body_num_filters,
-                body_num_res_blocks: body.body_num_res_blocks,
-                policy_head_num_filters: policy_head.policy_head_num_filters,
-                ..NNConfigOverrides::default()
-            }
-            .resolve_default();
-            nn_tablebase::train_nn_tablebase_policy::<6, 6>(500, 500, 500, nn_config, device);
-        }
-        NnTablebaseValue {
-            device,
-            body,
-            value_head,
-        } => {
-            let nn_config = NNConfigOverrides {
-                body_num_filters: body.body_num_filters,
-                body_num_res_blocks: body.body_num_res_blocks,
-                value_head_num_filters: value_head.value_head_num_filters,
-                value_head_hidden_layer_size: value_head.value_head_hidden_layer_size,
-                ..NNConfigOverrides::default()
-            }
-            .resolve_default();
-            nn_tablebase::train_nn_tablebase_value::<6, 6>(500, 500, 500, nn_config, device);
-        }
         NnAi(args) => nn_ai::train_ai(args.into_config().map_err(std::io::Error::other)?),
         NnMatch(args) => nn_ai::play_match(args.into_config()),
         Play(args) => play_game(args)?,
@@ -902,35 +830,32 @@ mod tests {
     #[test]
     fn test_nn_arch_cli_parsing() {
         let nz = |n| NonZeroUsize::new(n).unwrap();
-        let parse_sub = |sub: &str, extra: &[&str]| {
-            Cli::try_parse_from(["fairy", sub].into_iter().chain(extra.iter().copied()))
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(["fairy", "nn-ai"].into_iter().chain(extra.iter().copied()))
         };
 
-        // nn-ai: omitted flags stay None and device defaults to platform GPU.
-        let Command::NnAi(args) = parse_sub("nn-ai", &[]).unwrap().command else {
+        // Omitted flags stay None and device defaults to platform GPU.
+        let Command::NnAi(args) = parse(&[]).unwrap().command else {
             panic!("expected NnAi command");
         };
         assert_eq!(args.nn.to_overrides(), NNConfigOverrides::default());
         assert_eq!(args.device, ComputeDevice::default());
 
-        // nn-ai: custom flags including --body-num-res-blocks 0 and --device.
-        let Command::NnAi(args) = parse_sub(
-            "nn-ai",
-            &[
-                "--body-num-filters",
-                "64",
-                "--body-num-res-blocks",
-                "0",
-                "--value-head-num-filters",
-                "2",
-                "--value-head-hidden-layer-size",
-                "128",
-                "--policy-head-num-filters",
-                "16",
-                "--device",
-                ACTIVE_GPU_ARG,
-            ],
-        )
+        // Custom flags including --body-num-res-blocks 0 and --device.
+        let Command::NnAi(args) = parse(&[
+            "--body-num-filters",
+            "64",
+            "--body-num-res-blocks",
+            "0",
+            "--value-head-num-filters",
+            "2",
+            "--value-head-hidden-layer-size",
+            "128",
+            "--policy-head-num-filters",
+            "16",
+            "--device",
+            ACTIVE_GPU_ARG,
+        ])
         .unwrap()
         .command
         else {
@@ -948,7 +873,7 @@ mod tests {
         );
         assert_eq!(args.device, ComputeDevice::default());
 
-        // nn-ai: reject 0 for positive dims, negative values, and invalid --device values.
+        // Reject 0 for positive dims, negative values, and invalid --device values.
         for invalid in [
             &["--body-num-filters", "0"][..],
             &["--value-head-num-filters", "0"],
@@ -961,104 +886,7 @@ mod tests {
             &["--policy-head-num-filters=-1"],
             &["--device", "wgpu"],
         ] {
-            assert!(
-                parse_sub("nn-ai", invalid).is_err(),
-                "expected nn-ai failure for {invalid:?}"
-            );
-        }
-
-        // nn-tablebase-policy: defaults device to platform GPU, accepts body + policy + device, rejects value-head.
-        let Command::NnTablebasePolicy { device, .. } =
-            parse_sub("nn-tablebase-policy", &[]).unwrap().command
-        else {
-            panic!("expected NnTablebasePolicy command");
-        };
-        assert_eq!(device, ComputeDevice::default());
-
-        let Command::NnTablebasePolicy {
-            device,
-            body,
-            policy_head,
-        } = parse_sub(
-            "nn-tablebase-policy",
-            &[
-                "--device",
-                CUSTOM_GPU_ARG,
-                "--body-num-filters",
-                "48",
-                "--body-num-res-blocks",
-                "2",
-                "--policy-head-num-filters",
-                "12",
-            ],
-        )
-        .unwrap()
-        .command
-        else {
-            panic!("expected NnTablebasePolicy command");
-        };
-        assert_eq!(device, CUSTOM_GPU_DEVICE);
-        assert_eq!(body.body_num_filters, Some(nz(48)));
-        assert_eq!(body.body_num_res_blocks, Some(2));
-        assert_eq!(policy_head.policy_head_num_filters, Some(nz(12)));
-
-        for invalid in [
-            &["--value-head-num-filters", "4"][..],
-            &["--value-head-hidden-layer-size", "64"],
-            &["--device", "cuda:"],
-        ] {
-            assert!(
-                parse_sub("nn-tablebase-policy", invalid).is_err(),
-                "expected nn-tablebase-policy failure for {invalid:?}"
-            );
-        }
-
-        // nn-tablebase-value: defaults device to platform GPU, accepts body + value + device, rejects policy-head.
-        let Command::NnTablebaseValue { device, .. } =
-            parse_sub("nn-tablebase-value", &[]).unwrap().command
-        else {
-            panic!("expected NnTablebaseValue command");
-        };
-        assert_eq!(device, ComputeDevice::default());
-
-        let Command::NnTablebaseValue {
-            device,
-            body,
-            value_head,
-        } = parse_sub(
-            "nn-tablebase-value",
-            &[
-                "--device",
-                "flex",
-                "--body-num-filters",
-                "16",
-                "--body-num-res-blocks",
-                "0",
-                "--value-head-num-filters",
-                "6",
-                "--value-head-hidden-layer-size",
-                "32",
-            ],
-        )
-        .unwrap()
-        .command
-        else {
-            panic!("expected NnTablebaseValue command");
-        };
-        assert_eq!(device, ComputeDevice::Cpu);
-        assert_eq!(body.body_num_filters, Some(nz(16)));
-        assert_eq!(body.body_num_res_blocks, Some(0));
-        assert_eq!(value_head.value_head_num_filters, Some(nz(6)));
-        assert_eq!(value_head.value_head_hidden_layer_size, Some(nz(32)));
-
-        for invalid in [
-            &["--policy-head-num-filters", "8"][..],
-            &["--device", "cuda:"],
-        ] {
-            assert!(
-                parse_sub("nn-tablebase-value", invalid).is_err(),
-                "expected nn-tablebase-value failure for {invalid:?}"
-            );
+            assert!(parse(invalid).is_err(), "expected failure for {invalid:?}");
         }
     }
 
