@@ -124,7 +124,9 @@ mod tests {
     use super::*;
     use crate::board::{Board, BoardSquare};
     use crate::coord::Coord;
-    use crate::nn::{ResNetConfig, ResNetConfigOverrides};
+    use crate::nn::{
+        ResNetConfig, ResNetConfigOverrides, TransformerConfig, TransformerConfigOverrides,
+    };
     use crate::nn_ai::game::{BoardState, all_possible_moves_idx};
     use crate::nn_ai::mcts::{MctsSearch, SearchConfig};
     use crate::nn_ai::test_support::{TempFileGuard, TestSearch, nz, save_raw_model};
@@ -354,5 +356,125 @@ mod tests {
             !guard.as_ref().exists(),
             "BF16 save must fail before writing checkpoint file"
         );
+    }
+
+    #[test]
+    fn test_transformer_checkpoint_round_trip_and_cross_arch_rejection() {
+        let state = BoardState {
+            board: BoardSquare::<3, 3>::with_pieces(&[
+                (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+                (Coord::new(2, 2), Piece::new(Player::Black, Type::King)),
+            ]),
+            player: Player::White,
+        };
+        let device = Device::flex();
+        let moves_idx = all_possible_moves_idx(3, 3);
+        let num_moves = moves_idx.len();
+
+        let tf_cfg = NNConfig::Transformer(
+            TransformerConfig::new(nz(16), nz(2), nz(4), nz(24), nz(8), nz(12)).unwrap(),
+        );
+        let other_tf_cfg = NNConfig::Transformer(
+            TransformerConfig::new(nz(12), nz(1), nz(3), nz(16), nz(6), nz(10)).unwrap(),
+        );
+
+        let ts = TestSearch::<3, 3>::with_config(tf_cfg);
+        let (v_orig, p_orig) = ts.search().value_and_policy(&state).unwrap();
+
+        let tf_guard = TempFileGuard::new_bpk("transformer_round_trip");
+        let tf_no_ext = tf_guard.0.with_extension("");
+        save_model(&ts.model, &tf_guard);
+
+        for path in [tf_guard.as_ref(), tf_no_ext.as_path()] {
+            let loaded = load_model::<3, 3>(path, num_moves, &device);
+            assert_eq!(loaded.config(), tf_cfg);
+            let search = MctsSearch::<3, 3>::direct(
+                SearchConfig {
+                    all_possible_moves_idx: &moves_idx,
+                    exploration_factor: 1.0,
+                    num_rollouts_per_state: 4,
+                },
+                &loaded,
+                &device,
+            );
+            let (v_loaded, p_loaded) = search.value_and_policy(&state).unwrap();
+            assert_eq!(v_loaded, v_orig);
+            assert_eq!(p_loaded, p_orig);
+
+            // Matching Transformer target succeeds; mismatched Transformer or ResNet fails closed.
+            let mut matching = TestSearch::<3, 3>::with_config(tf_cfg);
+            assert_eq!(try_load_model_into(&mut matching.model, path), Ok(()));
+            let (v_match, p_match) = matching.search().value_and_policy(&state).unwrap();
+            assert_eq!(v_match, v_orig);
+            assert_eq!(p_match, p_orig);
+
+            for wrong_cfg in [other_tf_cfg, NNConfig::DEFAULT] {
+                let mut wrong = TestSearch::<3, 3>::with_config(wrong_cfg);
+                let err = try_load_model_into(&mut wrong.model, path).unwrap_err();
+                assert!(err.contains("does not match model config"), "{err}");
+            }
+
+            // resolve_train_nn_config accepts Unspecified and matching Transformer overrides,
+            // and rejects conflicting Transformer overrides or ResNet overrides.
+            assert_eq!(
+                resolve_train_nn_config(Some(path), NNConfigOverrides::Unspecified),
+                Ok(tf_cfg)
+            );
+            assert_eq!(
+                resolve_train_nn_config(
+                    Some(path),
+                    NNConfigOverrides::Transformer(TransformerConfigOverrides {
+                        d_model: Some(nz(16)),
+                        num_layers: Some(nz(2)),
+                        ..TransformerConfigOverrides::default()
+                    }),
+                ),
+                Ok(tf_cfg)
+            );
+            let err = resolve_train_nn_config(
+                Some(path),
+                NNConfigOverrides::Transformer(TransformerConfigOverrides {
+                    d_model: Some(nz(32)),
+                    ..TransformerConfigOverrides::default()
+                }),
+            )
+            .unwrap_err();
+            assert!(err.contains("d_model: CLI=32, checkpoint=16"), "{err}");
+
+            let cross_err = resolve_train_nn_config(
+                Some(path),
+                NNConfigOverrides::ResNet(ResNetConfigOverrides::default()),
+            )
+            .unwrap_err();
+            assert!(
+                cross_err.contains("arch: CLI=resnet, checkpoint=transformer"),
+                "{cross_err}"
+            );
+        }
+
+        // Cross-arch rejection in reverse: Transformer overrides against a ResNet checkpoint.
+        let resnet_guard = TempFileGuard::new_bpk("resnet_for_cross_arch");
+        let resnet_ts = TestSearch::<3, 3>::new();
+        save_model(&resnet_ts.model, &resnet_guard);
+        let err = resolve_train_nn_config(
+            Some(resnet_guard.as_ref()),
+            NNConfigOverrides::Transformer(TransformerConfigOverrides::default()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("arch: CLI=transformer, checkpoint=resnet"),
+            "{err}"
+        );
+
+        // BF16 Transformer save must fail before creating the checkpoint file.
+        let bf16_tf = ts.model.to_inference(burn::tensor::FloatDType::BF16);
+        let bf16_guard = TempFileGuard::new_bpk("transformer_bf16_reject");
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                save_model(&bf16_tf, &bf16_guard);
+            }))
+            .is_err()
+        );
+        assert!(!bf16_guard.as_ref().exists());
     }
 }

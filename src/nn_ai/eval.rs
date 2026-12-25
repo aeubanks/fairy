@@ -539,7 +539,7 @@ mod tests {
     use super::*;
     use crate::board::BoardSquare;
     use crate::coord::Coord;
-    use crate::nn::{NNConfig, ResNetConfig};
+    use crate::nn::{NNConfig, ResNetConfig, TransformerConfig};
     use crate::nn_ai::checkpoint::save_model;
     use crate::nn_ai::mcts::PlayoutCap;
     use crate::nn_ai::test_support::{
@@ -881,6 +881,55 @@ mod tests {
             &loaded_a,
             search_config,
             &loaded_b,
+            &device,
+            BatchConfig::resolve(nz(2), Some(nz(4))),
+            &openings,
+        );
+        assert_eq!(stats.games(), 4);
+        assert_eq!(stats.as_white.games(), 2);
+        assert_eq!(stats.as_black.games(), 2);
+        assert!(stats.total_plies >= 4);
+        assert!((0.0..=1.0).contains(&stats.score()));
+    }
+
+    #[test]
+    fn test_eval_match_resnet_vs_transformer() {
+        let device = Device::flex();
+        let dtype = inference_dtype(&device);
+        let moves_idx = all_possible_moves_idx(3, 3);
+        let num_moves = moves_idx.len();
+        let state = opposing_kings_state::<3, 3>();
+
+        let resnet_cfg = tiny_nn_config(8, 1);
+        let tf_cfg = NNConfig::Transformer(
+            TransformerConfig::new(nz(12), nz(1), nz(3), nz(18), nz(6), nz(8)).unwrap(),
+        );
+
+        let resnet_guard = TempFileGuard::new_bpk("match_resnet");
+        let tf_guard = TempFileGuard::new_bpk("match_transformer");
+        save_model(
+            &TestSearch::<3, 3>::with_config(resnet_cfg).model,
+            &resnet_guard,
+        );
+        save_model(&TestSearch::<3, 3>::with_config(tf_cfg).model, &tf_guard);
+
+        let loaded_resnet =
+            load_model::<3, 3>(&resnet_guard, num_moves, &device).to_inference(dtype);
+        let loaded_tf = load_model::<3, 3>(&tf_guard, num_moves, &device).to_inference(dtype);
+        assert_eq!(loaded_resnet.config(), resnet_cfg);
+        assert_eq!(loaded_tf.config(), tf_cfg);
+
+        let search_config = SearchConfig {
+            all_possible_moves_idx: &moves_idx,
+            exploration_factor: 1.0,
+            num_rollouts_per_state: 4,
+        };
+        let openings = generate_openings(&state, 2, 2, &mut StdRng::seed_from_u64(23));
+        let stats = eval_match(
+            search_config,
+            &loaded_resnet,
+            search_config,
+            &loaded_tf,
             &device,
             BatchConfig::resolve(nz(2), Some(nz(4))),
             &openings,

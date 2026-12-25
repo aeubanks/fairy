@@ -2,7 +2,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use fairy::board::{Board, Move, presets};
 use fairy::coord::Coord;
 use fairy::moves::all_legal_moves;
-use fairy::nn::{ComputeDevice, NNConfigOverrides, ResNetConfigOverrides};
+use fairy::nn::{
+    ComputeDevice, NNConfigOverrides, ResNetConfigOverrides, TransformerConfig,
+    TransformerConfigOverrides,
+};
 use fairy::nn_ai::{self, DrawReason, GameState, GameTermination, NnMove, NnPlayer};
 use fairy::piece::{Type::*, *};
 use fairy::player::{Player, Player::*};
@@ -277,8 +280,20 @@ fn parse_full_search_prob(s: &str) -> Result<f64, String> {
     Ok(p)
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum ArchArg {
+    Resnet,
+    Transformer,
+}
+
 #[derive(Args, Debug, Default)]
 struct NnArgs {
+    #[arg(
+        long,
+        value_enum,
+        help = "Neural network architecture [default: resnet]"
+    )]
+    arch: Option<ArchArg>,
     #[arg(
         long,
         help = "Number of convolutional filters in the NN body [default: 32]"
@@ -298,10 +313,25 @@ struct NnArgs {
         help = "Number of convolutional filters in the NN policy head [default: 8]"
     )]
     policy_head_num_filters: Option<NonZeroUsize>,
+    #[arg(long, help = "Transformer model dimension [default: 128]")]
+    d_model: Option<NonZeroUsize>,
+    #[arg(long, help = "Number of Transformer layers [default: 6]")]
+    num_layers: Option<NonZeroUsize>,
+    #[arg(long, help = "Number of Transformer attention heads [default: 4]")]
+    num_heads: Option<NonZeroUsize>,
+    #[arg(long, help = "Transformer SwiGLU FFN hidden dimension [default: 384]")]
+    ffn_dim: Option<NonZeroUsize>,
+    #[arg(
+        long,
+        help = "Transformer bilinear policy head dimension [default: 32]"
+    )]
+    policy_head_dim: Option<NonZeroUsize>,
+    #[arg(long, help = "Transformer value head hidden dimension [default: 64]")]
+    value_head_dim: Option<NonZeroUsize>,
 }
 
 impl NnArgs {
-    fn to_overrides(&self) -> NNConfigOverrides {
+    fn to_overrides(&self) -> Result<NNConfigOverrides, String> {
         let resnet = ResNetConfigOverrides {
             body_num_filters: self.body_num_filters,
             body_num_res_blocks: self.body_num_res_blocks,
@@ -309,10 +339,43 @@ impl NnArgs {
             value_head_hidden_layer_size: self.value_head_hidden_layer_size,
             policy_head_num_filters: self.policy_head_num_filters,
         };
-        if resnet.is_empty() {
-            NNConfigOverrides::Unspecified
-        } else {
-            NNConfigOverrides::ResNet(resnet)
+        let transformer = TransformerConfigOverrides {
+            d_model: self.d_model,
+            num_layers: self.num_layers,
+            num_heads: self.num_heads,
+            ffn_dim: self.ffn_dim,
+            policy_head_dim: self.policy_head_dim,
+            value_head_dim: self.value_head_dim,
+        };
+        let has_resnet = !resnet.is_empty();
+        let has_transformer = !transformer.is_empty();
+
+        if has_resnet && has_transformer {
+            return Err("cannot combine ResNet flags with Transformer flags".to_string());
+        }
+
+        match self.arch {
+            None => {
+                if has_resnet {
+                    Ok(NNConfigOverrides::ResNet(resnet))
+                } else if has_transformer {
+                    Ok(NNConfigOverrides::Transformer(transformer))
+                } else {
+                    Ok(NNConfigOverrides::Unspecified)
+                }
+            }
+            Some(ArchArg::Resnet) => {
+                if has_transformer {
+                    return Err("Transformer flags cannot be used with --arch resnet".to_string());
+                }
+                Ok(NNConfigOverrides::ResNet(resnet))
+            }
+            Some(ArchArg::Transformer) => {
+                if has_resnet {
+                    return Err("ResNet flags cannot be used with --arch transformer".to_string());
+                }
+                Ok(NNConfigOverrides::Transformer(transformer))
+            }
         }
     }
 }
@@ -399,6 +462,22 @@ impl NnAiArgs {
                 return Err("--full-search-prob requires --fast-rollouts".to_string());
             }
         };
+        let nn_config_overrides = self.nn.to_overrides()?;
+        if self.load_vars_path.is_none() {
+            nn_config_overrides.resolve_default()?;
+        } else if let NNConfigOverrides::Transformer(tf) = nn_config_overrides
+            && let (Some(d_model), Some(num_heads)) = (tf.d_model, tf.num_heads)
+        {
+            let d = TransformerConfig::DEFAULT;
+            TransformerConfig::new(
+                d_model,
+                tf.num_layers.unwrap_or(d.num_layers()),
+                num_heads,
+                tf.ffn_dim.unwrap_or(d.ffn_dim()),
+                tf.policy_head_dim.unwrap_or(d.policy_head_dim()),
+                tf.value_head_dim.unwrap_or(d.value_head_dim()),
+            )?;
+        }
         Ok(nn_ai::TrainAiConfig {
             load_vars_path: self.load_vars_path,
             save_vars_path: self.save_vars_path,
@@ -413,7 +492,7 @@ impl NnAiArgs {
             replay_buffer_capacity: self.replay_buffer_capacity,
             inference_batch_size: self.inference_batch_size,
             num_workers: self.num_workers,
-            nn_config_overrides: self.nn.to_overrides(),
+            nn_config_overrides,
             device: self.device,
         })
     }
@@ -822,6 +901,8 @@ mod tests {
             &["--exploration-factor=NaN"],
             &["--exploration-factor=inf"],
             &["--body-num-filters", "64"],
+            &["--arch", "transformer"],
+            &["--d-model", "64"],
             &["--device", "gpu"],
             &["--inference-batch-size", "0"],
             &["--inference-batch-size=-1"],
@@ -838,16 +919,53 @@ mod tests {
         let parse = |extra: &[&str]| {
             Cli::try_parse_from(["fairy", "nn-ai"].into_iter().chain(extra.iter().copied()))
         };
-
-        // Omitted flags stay None and device defaults to platform GPU.
-        let Command::NnAi(args) = parse(&[]).unwrap().command else {
-            panic!("expected NnAi command");
+        let parse_config = |extra: &[&str]| match parse(extra).unwrap().command {
+            Command::NnAi(args) => args.into_config(),
+            _ => panic!("expected NnAi command"),
         };
-        assert_eq!(args.nn.to_overrides(), NNConfigOverrides::default());
-        assert_eq!(args.device, ComputeDevice::default());
 
-        // Custom flags including --body-num-res-blocks 0 and --device.
-        let Command::NnAi(args) = parse(&[
+        // Omitted flags stay Unspecified and device defaults to platform GPU.
+        let default_cfg = parse_config(&[]).unwrap();
+        assert_eq!(
+            default_cfg.nn_config_overrides,
+            NNConfigOverrides::Unspecified
+        );
+        assert_eq!(default_cfg.device, ComputeDevice::default());
+
+        // Explicit --arch resnet and --arch transformer with no overrides.
+        assert_eq!(
+            parse_config(&["--arch", "resnet"])
+                .unwrap()
+                .nn_config_overrides,
+            NNConfigOverrides::ResNet(ResNetConfigOverrides::default())
+        );
+        assert_eq!(
+            parse_config(&["--arch", "transformer"])
+                .unwrap()
+                .nn_config_overrides,
+            NNConfigOverrides::Transformer(TransformerConfigOverrides::default())
+        );
+
+        // Resuming from checkpoint without --arch stays Unspecified.
+        assert_eq!(
+            parse_config(&["--load-vars", "ckpt.bpk"])
+                .unwrap()
+                .nn_config_overrides,
+            NNConfigOverrides::Unspecified
+        );
+        // Partial --d-model with --load-vars defers head-dim divisibility to checkpoint metadata.
+        assert_eq!(
+            parse_config(&["--load-vars", "ckpt.bpk", "--d-model", "18"])
+                .unwrap()
+                .nn_config_overrides,
+            NNConfigOverrides::Transformer(TransformerConfigOverrides {
+                d_model: Some(nz(18)),
+                ..TransformerConfigOverrides::default()
+            })
+        );
+
+        // Custom ResNet flags (inferred without --arch) including --body-num-res-blocks 0.
+        let resnet_cfg = parse_config(&[
             "--body-num-filters",
             "64",
             "--body-num-res-blocks",
@@ -861,13 +979,9 @@ mod tests {
             "--device",
             ACTIVE_GPU_ARG,
         ])
-        .unwrap()
-        .command
-        else {
-            panic!("expected NnAi command");
-        };
+        .unwrap();
         assert_eq!(
-            args.nn.to_overrides(),
+            resnet_cfg.nn_config_overrides,
             NNConfigOverrides::ResNet(ResNetConfigOverrides {
                 body_num_filters: Some(nz(64)),
                 body_num_res_blocks: Some(0),
@@ -876,11 +990,43 @@ mod tests {
                 policy_head_num_filters: Some(nz(16)),
             })
         );
-        assert_eq!(args.device, ComputeDevice::default());
+        assert_eq!(resnet_cfg.device, ComputeDevice::default());
 
-        // Reject 0 for positive dims, negative values, and invalid --device values.
+        // Custom Transformer flags (both inferred without --arch and explicit --arch transformer).
+        let expected_tf = NNConfigOverrides::Transformer(TransformerConfigOverrides {
+            d_model: Some(nz(64)),
+            num_layers: Some(nz(4)),
+            num_heads: Some(nz(4)),
+            ffn_dim: Some(nz(192)),
+            policy_head_dim: Some(nz(16)),
+            value_head_dim: Some(nz(32)),
+        });
+        for prefix in [&[][..], &["--arch", "transformer"]] {
+            let mut flags = prefix.to_vec();
+            flags.extend_from_slice(&[
+                "--d-model",
+                "64",
+                "--num-layers",
+                "4",
+                "--num-heads",
+                "4",
+                "--ffn-dim",
+                "192",
+                "--policy-head-dim",
+                "16",
+                "--value-head-dim",
+                "32",
+            ]);
+            assert_eq!(
+                parse_config(&flags).unwrap().nn_config_overrides,
+                expected_tf
+            );
+        }
+
+        // Reject 0 for positive dims, negative values, invalid --arch, and invalid --device.
         for invalid in [
-            &["--body-num-filters", "0"][..],
+            &["--arch", "mlp"][..],
+            &["--body-num-filters", "0"],
             &["--value-head-num-filters", "0"],
             &["--value-head-hidden-layer-size", "0"],
             &["--policy-head-num-filters", "0"],
@@ -889,9 +1035,68 @@ mod tests {
             &["--value-head-num-filters=-1"],
             &["--value-head-hidden-layer-size=-1"],
             &["--policy-head-num-filters=-1"],
+            &["--d-model", "0"],
+            &["--num-layers", "0"],
+            &["--num-heads", "0"],
+            &["--ffn-dim", "0"],
+            &["--policy-head-dim", "0"],
+            &["--value-head-dim", "0"],
+            &["--d-model=-1"],
+            &["--num-layers=-1"],
+            &["--num-heads=-1"],
+            &["--ffn-dim=-1"],
+            &["--policy-head-dim=-1"],
+            &["--value-head-dim=-1"],
             &["--device", "wgpu"],
         ] {
             assert!(parse(invalid).is_err(), "expected failure for {invalid:?}");
+        }
+
+        // Reject mutual-exclusion violations and invalid (d_model, num_heads) shapes.
+        for invalid_combo in [
+            &["--body-num-filters", "32", "--d-model", "64"][..],
+            &["--arch", "resnet", "--d-model", "64"],
+            &["--arch", "resnet", "--num-layers", "2"],
+            &["--arch", "transformer", "--body-num-filters", "32"],
+            &["--arch", "transformer", "--body-num-res-blocks", "0"],
+            &[
+                "--arch",
+                "transformer",
+                "--d-model",
+                "10",
+                "--num-heads",
+                "4",
+            ],
+            &[
+                "--arch",
+                "transformer",
+                "--d-model",
+                "12",
+                "--num-heads",
+                "4",
+            ],
+            &["--d-model", "12"],
+            &[
+                "--load-vars",
+                "ckpt.bpk",
+                "--d-model",
+                "12",
+                "--num-heads",
+                "4",
+            ],
+            &[
+                "--load-vars",
+                "ckpt.bpk",
+                "--d-model",
+                "10",
+                "--num-heads",
+                "4",
+            ],
+        ] {
+            assert!(
+                parse_config(invalid_combo).is_err(),
+                "expected config error for {invalid_combo:?}"
+            );
         }
     }
 

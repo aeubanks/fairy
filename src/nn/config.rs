@@ -454,7 +454,7 @@ pub enum NNConfigOverrides {
 }
 
 impl NNConfigOverrides {
-    pub(crate) fn resolve_default(self) -> Result<NNConfig, String> {
+    pub fn resolve_default(self) -> Result<NNConfig, String> {
         match self {
             Self::Unspecified => Ok(NNConfig::DEFAULT),
             Self::ResNet(overrides) => Ok(NNConfig::ResNet(overrides.resolve_default())),

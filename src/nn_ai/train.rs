@@ -982,7 +982,7 @@ mod tests {
     use crate::board::{Board, BoardSquare};
     use crate::coord::Coord;
     use crate::moves;
-    use crate::nn::ResNetConfig;
+    use crate::nn::{ResNetConfig, TransformerConfig};
     use crate::nn_ai::checkpoint::try_load_model;
     use crate::nn_ai::eval::{MatchStats, eval_match};
     use crate::nn_ai::game::{GameState, move_probabilities};
@@ -1747,6 +1747,47 @@ mod tests {
             full_stats.samples_trained,
             full_stats.training_steps * batch_size.min(full_len)
         );
+    }
+
+    #[test]
+    fn test_train_epochs_transformer_smoke() {
+        let state = opposing_kings_state::<3, 3>();
+        let tf_cfg = NNConfig::Transformer(
+            TransformerConfig::new(nz(8), nz(1), nz(2), nz(16), nz(4), nz(8)).unwrap(),
+        );
+        let mcts = Mcts::<3, 3>::with_params(
+            ComputeDevice::Cpu,
+            MctsParams {
+                num_games_per_epoch: 2,
+                playout_cap: PlayoutCap::fixed(nz(4)),
+                batch_size: 2,
+                training_steps_per_epoch: 2,
+                inference_batch_size: nz(2),
+                num_workers: Some(nz(2)),
+                nn_config: tf_cfg,
+                ..MctsParams::for_testing()
+            },
+        );
+        let ckpt = TempFileGuard::new_bpk("train_epochs_transformer_smoke");
+        let mut buf = ReplayBuffer::new(nz(64));
+        let mut ran = false;
+        let trained = mcts.train_epochs(&state, &mut buf, 1, |epoch, stats, epoch_model| {
+            assert_eq!(epoch, 0);
+            assert!(stats.num_games() >= 2);
+            assert!(stats.value_loss.is_finite());
+            assert!(stats.policy_loss.is_finite());
+            epoch_model.save_vars(&ckpt);
+            let eval = epoch_model.eval_vs_random(&state, 2);
+            assert_eq!(eval.games(), 2);
+            ran = true;
+        });
+        assert!(ran);
+        assert!(!buf.is_empty());
+        assert_eq!(trained.model.config(), tf_cfg);
+
+        let num_moves = trained.all_possible_moves_idx.len();
+        let reloaded = try_load_model::<3, 3>(&ckpt, num_moves, &trained.device).unwrap();
+        assert_eq!(reloaded.config(), tf_cfg);
     }
 
     #[test]
