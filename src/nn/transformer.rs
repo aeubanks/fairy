@@ -2,7 +2,7 @@ use super::NUM_PLANES;
 use super::config::TransformerConfig;
 use crate::moves;
 use burn::module::{Module, Param};
-use burn::nn::{Linear, LinearConfig, RmsNorm, RmsNormConfig, SwiGlu, SwiGluConfig};
+use burn::nn::{Linear, LinearConfig, RmsNorm, RmsNormConfig};
 use burn::tensor::activation;
 use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 use rand::{Rng, thread_rng};
@@ -154,9 +154,10 @@ fn build_board_geometry(
 }
 
 fn apply_rope(x: Tensor<4>, cos: Tensor<4>, sin: Tensor<4>) -> Tensor<4> {
-    let mut halves = x.chunk(2, 3);
-    let x1 = halves.pop().expect("even head_dim splits into 2 halves");
-    let x0 = halves.pop().expect("even head_dim splits into 2 halves");
+    let [x0, x1]: [Tensor<4>; 2] = x
+        .chunk(2, 3)
+        .try_into()
+        .expect("even head_dim splits into 2 halves");
     let y0 = x0.clone() * cos.clone() - x1.clone() * sin.clone();
     let y1 = x0 * sin + x1 * cos;
     Tensor::cat(vec![y0, y1], 3)
@@ -164,9 +165,7 @@ fn apply_rope(x: Tensor<4>, cos: Tensor<4>, sin: Tensor<4>) -> Tensor<4> {
 
 #[derive(Module, Debug)]
 struct SelfAttention2dRope {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
+    qkv_proj: Linear,
     o_proj: Linear,
     theta_x: Param<Tensor<2>>,
     theta_y: Param<Tensor<2>>,
@@ -178,12 +177,6 @@ impl SelfAttention2dRope {
         debug_assert_eq!(head_dim * num_heads, d_model);
         debug_assert!(head_dim.is_multiple_of(2));
         let half_dim = head_dim / 2;
-
-        let linear = || {
-            LinearConfig::new(d_model, d_model)
-                .with_bias(false)
-                .init(device)
-        };
 
         let mut rng = thread_rng();
         let mut tx = Vec::with_capacity(num_heads * half_dim);
@@ -198,10 +191,13 @@ impl SelfAttention2dRope {
         }
 
         Self {
-            q_proj: linear(),
-            k_proj: linear(),
-            v_proj: linear(),
-            o_proj: linear(),
+            // Fuse Q, K, and V into a single projection so one dense 2D GEMM computes all three.
+            qkv_proj: LinearConfig::new(d_model, 3 * d_model)
+                .with_bias(false)
+                .init(device),
+            o_proj: LinearConfig::new(d_model, d_model)
+                .with_bias(false)
+                .init(device),
             theta_x: Param::from_data(TensorData::new(tx, [num_heads, half_dim]), device),
             theta_y: Param::from_data(TensorData::new(ty, [num_heads, half_dim]), device),
         }
@@ -234,58 +230,82 @@ impl SelfAttention2dRope {
         }
     }
 
-    fn forward(&self, x: Tensor<3>, pos_x: &Tensor<1>, pos_y: &Tensor<1>) -> Tensor<3> {
-        let [batch, seq_len, d_model] = x.dims();
+    fn forward(
+        &self,
+        x: Tensor<2>,
+        batch: usize,
+        seq_len: usize,
+        pos_x: &Tensor<1>,
+        pos_y: &Tensor<1>,
+    ) -> Tensor<2> {
+        let [tokens, d_model] = x.dims();
+        debug_assert_eq!(tokens, batch * seq_len);
         let [num_heads, half_dim] = self.theta_x.dims();
         let head_dim = half_dim * 2;
         let dtype = x.dtype();
 
-        let q = self
-            .q_proj
-            .forward(x.clone())
-            .reshape([batch, seq_len, num_heads, head_dim])
-            .swap_dims(1, 2);
-        let k = self
-            .k_proj
-            .forward(x.clone())
-            .reshape([batch, seq_len, num_heads, head_dim])
-            .swap_dims(1, 2);
-        let v = self
-            .v_proj
+        let [q, k, v]: [Tensor<2>; 3] = self
+            .qkv_proj
             .forward(x)
-            .reshape([batch, seq_len, num_heads, head_dim])
-            .swap_dims(1, 2);
+            .chunk(3, 1)
+            .try_into()
+            .expect("qkv_proj splits into 3 chunks");
+
+        let to_heads = |t: Tensor<2>| {
+            t.reshape([batch, seq_len, num_heads, head_dim])
+                .swap_dims(1, 2)
+        };
+        let q = to_heads(q);
+        let k = to_heads(k);
+        let v = to_heads(v);
 
         let (cos, sin) = self.rope_cos_sin(pos_x, pos_y, dtype);
-        let q = apply_rope(q, cos.clone(), sin.clone());
-        let k = apply_rope(k, cos, sin);
+        let q =
+            apply_rope(q, cos.clone(), sin.clone()).reshape([batch * num_heads, seq_len, head_dim]);
+        let k = apply_rope(k, cos, sin).reshape([batch * num_heads, seq_len, head_dim]);
+        // Rank-reducing a non-contiguous [B, H, S, head_dim] view to [B*H, S, head_dim]
+        // materializes a contiguous V buffer before attn @ v, avoiding CubeCL's
+        // HighlyPermuted matmul layout and its degraded autotune key.
+        let v = v.reshape([batch * num_heads, seq_len, head_dim]);
 
         let scale = (head_dim as f32).sqrt().recip();
-        let scores = q.matmul(k.swap_dims(2, 3)).mul_scalar(scale);
-        let attn = activation::softmax(scores, 3).matmul(v);
-        let out = attn.swap_dims(1, 2).reshape([batch, seq_len, d_model]);
+        let scores = q.matmul(k.swap_dims(1, 2)).mul_scalar(scale);
+        let attn = activation::softmax(scores, 2).matmul(v);
+        let out = attn
+            .reshape([batch, num_heads, seq_len, head_dim])
+            .swap_dims(1, 2)
+            .reshape([tokens, d_model]);
         self.o_proj.forward(out)
     }
 }
 
 #[derive(Module, Debug)]
 struct SwiGluFfn {
-    swiglu: SwiGlu,
+    gate_up_proj: Linear,
     down_proj: Linear,
 }
 
 impl SwiGluFfn {
     fn new(d_model: usize, ffn_dim: usize, device: &Device) -> Self {
         Self {
-            swiglu: SwiGluConfig::new(d_model, ffn_dim).init(device),
+            // Fuse SwiGLU gate and up projections into one dense 2D GEMM.
+            gate_up_proj: LinearConfig::new(d_model, 2 * ffn_dim)
+                .with_bias(false)
+                .init(device),
             down_proj: LinearConfig::new(ffn_dim, d_model)
                 .with_bias(false)
                 .init(device),
         }
     }
 
-    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        self.down_proj.forward(self.swiglu.forward(x))
+    fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        let [gate, up]: [Tensor<2>; 2] = self
+            .gate_up_proj
+            .forward(x)
+            .chunk(2, 1)
+            .try_into()
+            .expect("gate_up_proj splits into 2 halves");
+        self.down_proj.forward(activation::silu(gate) * up)
     }
 }
 
@@ -308,31 +328,56 @@ impl TransformerBlock {
         }
     }
 
-    fn forward(&self, x: Tensor<3>, pos_x: &Tensor<1>, pos_y: &Tensor<1>) -> Tensor<3> {
-        let x = x.clone() + self.attn.forward(self.attn_norm.forward(x), pos_x, pos_y);
+    fn forward(
+        &self,
+        x: Tensor<2>,
+        batch: usize,
+        seq_len: usize,
+        pos_x: &Tensor<1>,
+        pos_y: &Tensor<1>,
+    ) -> Tensor<2> {
+        let x = x.clone()
+            + self
+                .attn
+                .forward(self.attn_norm.forward(x), batch, seq_len, pos_x, pos_y);
         x.clone() + self.ffn.forward(self.ffn_norm.forward(x))
     }
 }
 
 #[derive(Module, Debug)]
 struct BilinearPolicyHead {
-    from_proj: Linear,
-    to_proj: Linear,
+    from_to_proj: Linear,
 }
 
 impl BilinearPolicyHead {
     fn new(d_model: usize, policy_head_dim: usize, device: &Device) -> Self {
         Self {
-            from_proj: LinearConfig::new(d_model, policy_head_dim).init(device),
-            to_proj: LinearConfig::new(d_model, policy_head_dim).init(device),
+            // Fuse from/to square projections into one 2D GEMM to better fill matmul tiles.
+            from_to_proj: LinearConfig::new(d_model, 2 * policy_head_dim).init(device),
         }
     }
 
-    fn forward(&self, x: Tensor<3>, move_indices: Tensor<1, Int>) -> Tensor<2> {
-        let [batch, seq_len, _] = x.dims();
-        let d_policy = self.from_proj.weight.dims()[1];
-        let from = self.from_proj.forward(x.clone());
-        let to = self.to_proj.forward(x);
+    fn forward(
+        &self,
+        x: Tensor<2>,
+        batch: usize,
+        seq_len: usize,
+        move_indices: Tensor<1, Int>,
+    ) -> Tensor<2> {
+        let [tokens, _] = x.dims();
+        debug_assert_eq!(tokens, batch * seq_len);
+        let out_dim = self.from_to_proj.weight.dims()[1];
+        debug_assert!(out_dim.is_multiple_of(2));
+        let d_policy = out_dim / 2;
+
+        let [from, to]: [Tensor<2>; 2] = self
+            .from_to_proj
+            .forward(x)
+            .chunk(2, 1)
+            .try_into()
+            .expect("from_to_proj splits into 2 halves");
+        let from = from.reshape([batch, seq_len, d_policy]);
+        let to = to.reshape([batch, seq_len, d_policy]);
         let scores = from
             .matmul(to.swap_dims(1, 2))
             .div_scalar((d_policy as f32).sqrt());
@@ -358,10 +403,17 @@ impl AttentionPoolValueHead {
         }
     }
 
-    fn forward(&self, x: Tensor<3>) -> Tensor<1> {
-        let [batch, _seq_len, d_model] = x.dims();
-        let weights = activation::softmax(self.pool_proj.forward(x.clone()), 1);
-        let pooled = (x * weights).sum_dim(1).reshape([batch, d_model]);
+    fn forward(&self, x: Tensor<2>, batch: usize, seq_len: usize) -> Tensor<1> {
+        let [tokens, d_model] = x.dims();
+        debug_assert_eq!(tokens, batch * seq_len);
+        let pool_logits = self
+            .pool_proj
+            .forward(x.clone())
+            .reshape([batch, seq_len, 1]);
+        let weights = activation::softmax(pool_logits, 1);
+        let pooled = (x.reshape([batch, seq_len, d_model]) * weights)
+            .sum_dim(1)
+            .reshape([batch, d_model]);
         let hidden = activation::silu(self.lin1.forward(pooled));
         activation::tanh(self.lin2.forward(hidden)).reshape([batch])
     }
@@ -403,8 +455,10 @@ impl Transformer {
             .expect("num_heads must be non-zero");
         let ffn_dim = NonZeroUsize::new(first_block.ffn.down_proj.weight.dims()[0])
             .expect("ffn_dim must be non-zero");
-        let policy_head_dim = NonZeroUsize::new(self.policy_head.from_proj.weight.dims()[1])
-            .expect("policy_head_dim must be non-zero");
+        let from_to_dim = self.policy_head.from_to_proj.weight.dims()[1];
+        debug_assert!(from_to_dim.is_multiple_of(2));
+        let policy_head_dim =
+            NonZeroUsize::new(from_to_dim / 2).expect("policy_head_dim must be non-zero");
         let value_head_dim = NonZeroUsize::new(self.value_head.lin1.weight.dims()[1])
             .expect("value_head_dim must be non-zero");
         TransformerConfig::new(
@@ -437,16 +491,22 @@ impl Transformer {
         let coords = geom
             .coord_features
             .expand([batch, seq_len, NUM_COORD_FEATURES]);
-        let tokens = Tensor::cat(vec![board_tokens, coords], 2);
+        // Keep the trunk in 2D [B*S, D] so Burn launches dense 2D GEMMs instead of
+        // leaving 3D [B, S, D] matmuls batched with padded row tiles; RmsNorm acts
+        // identically along the last dimension.
+        let tokens =
+            Tensor::cat(vec![board_tokens, coords], 2).reshape([batch * seq_len, INPUT_TOKEN_DIM]);
 
         let mut x = self.input_proj.forward(tokens);
         for block in &self.blocks {
-            x = block.forward(x, &geom.pos_x, &geom.pos_y);
+            x = block.forward(x, batch, seq_len, &geom.pos_x, &geom.pos_y);
         }
         x = self.final_norm.forward(x);
 
-        let ps = self.policy_head.forward(x.clone(), geom.move_indices);
-        let vs = self.value_head.forward(x);
+        let ps = self
+            .policy_head
+            .forward(x.clone(), batch, seq_len, geom.move_indices);
+        let vs = self.value_head.forward(x, batch, seq_len);
         (ps, vs)
     }
 }
@@ -553,8 +613,15 @@ mod tests {
 
         check(&net, &[b12], &dev);
         check(&net, &[b33.clone(), BoardSquare::<3, 3>::default()], &dev);
-        check(&net, &[b66, BoardSquare::<6, 6>::default()], &dev);
+        check(&net, &[b66.clone(), BoardSquare::<6, 6>::default()], &dev);
         check(&net, &[b67], &dev);
+
+        // Also cover batch=1, num_heads=1 so single-head and multi-head V reshapes are both tested.
+        let single_head_cfg =
+            TransformerConfig::new(nz(8), nz(1), nz(1), nz(12), nz(4), nz(6)).unwrap();
+        let single_head_net = Transformer::new(single_head_cfg, &dev);
+        check(&single_head_net, &[b33], &dev);
+        check(&single_head_net, &[b66], &dev);
     }
 
     #[test]
@@ -614,13 +681,15 @@ mod tests {
         let geom = build_board_geometry(w, h, &dev, DType::F32);
         let all_moves = moves::all_possible_moves(w as i8, h as i8);
 
-        // Set from_proj = identity on first 2 dims and to_proj = identity on next 2 dims
-        // with d_policy = 1, encoding unique square ids so logit(from, to) = from_val * to_val.
+        // Set from_to_proj to identity [2, 2] with d_policy = 1, encoding unique square ids
+        // so logit(from, to) = from_val * to_val.
         let mut head = BilinearPolicyHead::new(2, 1, &dev);
-        head.from_proj.weight = Param::from_data(TensorData::new(vec![1.0f32, 0.0], [2, 1]), &dev);
-        head.from_proj.bias = Some(Param::from_data(TensorData::new(vec![0.0f32], [1]), &dev));
-        head.to_proj.weight = Param::from_data(TensorData::new(vec![0.0f32, 1.0], [2, 1]), &dev);
-        head.to_proj.bias = Some(Param::from_data(TensorData::new(vec![0.0f32], [1]), &dev));
+        head.from_to_proj.weight =
+            Param::from_data(TensorData::new(vec![1.0f32, 0.0, 0.0, 1.0], [2, 2]), &dev);
+        head.from_to_proj.bias = Some(Param::from_data(
+            TensorData::new(vec![0.0f32, 0.0], [2]),
+            &dev,
+        ));
 
         // Token s = y * w + x gets feature [from_val(s), to_val(s)] with prime-like factors.
         let mut x_data = Vec::with_capacity(seq_len * 2);
@@ -628,9 +697,9 @@ mod tests {
             x_data.push((s + 1) as f32);
             x_data.push((s + 101) as f32);
         }
-        let x = Tensor::<3>::from_data(TensorData::new(x_data, [1, seq_len, 2]), &dev);
+        let x = Tensor::<2>::from_data(TensorData::new(x_data, [seq_len, 2]), &dev);
         let logits = head
-            .forward(x, geom.move_indices)
+            .forward(x, 1, seq_len, geom.move_indices)
             .into_data()
             .try_to_vec::<f32>()
             .unwrap();
@@ -772,6 +841,9 @@ mod tests {
                 "unexpected tensor key prefix in Transformer burnpack: {name}"
             );
         }
+        assert!(names.contains(&"blocks.0.attn.qkv_proj.weight"));
+        assert!(names.contains(&"blocks.0.ffn.gate_up_proj.weight"));
+        assert!(names.contains(&"policy_head.from_to_proj.weight"));
         assert!(names.contains(&"blocks.0.attn.theta_x"));
         assert!(names.contains(&"blocks.0.attn.theta_y"));
 
