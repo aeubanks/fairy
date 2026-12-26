@@ -3,6 +3,7 @@ use super::config::TransformerConfig;
 use crate::moves;
 use burn::module::{Module, Param};
 use burn::nn::{Linear, LinearConfig, RmsNorm, RmsNormConfig};
+use burn::store::{ApplyResult, ModuleSnapshot, ModuleStore};
 use burn::tensor::activation;
 use burn::tensor::{DType, Device, Int, Tensor, TensorData};
 use rand::{Rng, thread_rng};
@@ -163,12 +164,87 @@ fn apply_rope(x: Tensor<4>, cos: Tensor<4>, sin: Tensor<4>) -> Tensor<4> {
     Tensor::cat(vec![y0, y1], 3)
 }
 
+#[derive(Clone, Debug)]
+struct CachedRope {
+    width: usize,
+    height: usize,
+    device: Device,
+    dtype: DType,
+    cos: Tensor<4>,
+    sin: Tensor<4>,
+}
+
+#[derive(Debug)]
+struct RopeCache(Mutex<Option<CachedRope>>);
+
+impl RopeCache {
+    fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    fn clear(&self) {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+
+    fn get_or_build(
+        &self,
+        width: usize,
+        height: usize,
+        device: &Device,
+        dtype: DType,
+        build: impl FnOnce() -> (Tensor<4>, Tensor<4>),
+    ) -> (Tensor<4>, Tensor<4>) {
+        {
+            let guard = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(ref cached) = *guard {
+                if cached.width == width
+                    && cached.height == height
+                    && cached.device == *device
+                    && cached.dtype == dtype
+                {
+                    return (cached.cos.clone(), cached.sin.clone());
+                }
+            }
+        }
+
+        let (cos, sin) = build();
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(CachedRope {
+            width,
+            height,
+            device: device.clone(),
+            dtype,
+            cos: cos.clone(),
+            sin: sin.clone(),
+        });
+        (cos, sin)
+    }
+}
+
+impl Clone for RopeCache {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Module, Debug)]
 struct SelfAttention2dRope {
     qkv_proj: Linear,
     o_proj: Linear,
     theta_x: Param<Tensor<2>>,
     theta_y: Param<Tensor<2>>,
+    #[module(skip)]
+    rope_cache: RopeCache,
 }
 
 impl SelfAttention2dRope {
@@ -200,10 +276,11 @@ impl SelfAttention2dRope {
                 .init(device),
             theta_x: Param::from_data(TensorData::new(tx, [num_heads, half_dim]), device),
             theta_y: Param::from_data(TensorData::new(ty, [num_heads, half_dim]), device),
+            rope_cache: RopeCache::new(),
         }
     }
 
-    fn rope_cos_sin(
+    fn compute_rope_cos_sin(
         &self,
         pos_x: &Tensor<1>,
         pos_y: &Tensor<1>,
@@ -230,14 +307,22 @@ impl SelfAttention2dRope {
         }
     }
 
-    fn forward(
-        &self,
-        x: Tensor<2>,
-        batch: usize,
-        seq_len: usize,
-        pos_x: &Tensor<1>,
-        pos_y: &Tensor<1>,
-    ) -> Tensor<2> {
+    fn rope_cos_sin(&self, geom: &CachedGeometry, dtype: DType) -> (Tensor<4>, Tensor<4>) {
+        let device = geom.pos_x.device();
+        // Bypass caching whenever inputs or frequency parameters live on an autodiff
+        // device so gradients always flow into theta_x and theta_y and parameter updates
+        // never read stale cached angles.
+        if device.is_autodiff() || self.theta_x.val().device().is_autodiff() {
+            return self.compute_rope_cos_sin(&geom.pos_x, &geom.pos_y, dtype);
+        }
+        self.rope_cache
+            .get_or_build(geom.width, geom.height, &device, dtype, || {
+                self.compute_rope_cos_sin(&geom.pos_x, &geom.pos_y, dtype)
+            })
+    }
+
+    fn forward(&self, x: Tensor<2>, batch: usize, geom: &CachedGeometry) -> Tensor<2> {
+        let seq_len = geom.width * geom.height;
         let [tokens, d_model] = x.dims();
         debug_assert_eq!(tokens, batch * seq_len);
         let [num_heads, half_dim] = self.theta_x.dims();
@@ -259,7 +344,7 @@ impl SelfAttention2dRope {
         let k = to_heads(k);
         let v = to_heads(v);
 
-        let (cos, sin) = self.rope_cos_sin(pos_x, pos_y, dtype);
+        let (cos, sin) = self.rope_cos_sin(geom, dtype);
         let q =
             apply_rope(q, cos.clone(), sin.clone()).reshape([batch * num_heads, seq_len, head_dim]);
         let k = apply_rope(k, cos, sin).reshape([batch * num_heads, seq_len, head_dim]);
@@ -328,18 +413,8 @@ impl TransformerBlock {
         }
     }
 
-    fn forward(
-        &self,
-        x: Tensor<2>,
-        batch: usize,
-        seq_len: usize,
-        pos_x: &Tensor<1>,
-        pos_y: &Tensor<1>,
-    ) -> Tensor<2> {
-        let x = x.clone()
-            + self
-                .attn
-                .forward(self.attn_norm.forward(x), batch, seq_len, pos_x, pos_y);
+    fn forward(&self, x: Tensor<2>, batch: usize, geom: &CachedGeometry) -> Tensor<2> {
+        let x = x.clone() + self.attn.forward(self.attn_norm.forward(x), batch, geom);
         x.clone() + self.ffn.forward(self.ffn_norm.forward(x))
     }
 }
@@ -476,6 +551,19 @@ impl Transformer {
         self.input_proj.weight.dtype()
     }
 
+    pub(super) fn load_from_store<S: ModuleStore>(
+        &mut self,
+        store: &mut S,
+    ) -> Result<ApplyResult, S::Error> {
+        let result = self.load_from(store);
+        // Clear cached RoPE angles unconditionally, even on Err, because a partial
+        // store load may have overwritten theta_x or theta_y in place.
+        for block in &self.blocks {
+            block.attn.rope_cache.clear();
+        }
+        result
+    }
+
     pub(super) fn forward(&self, xs: Tensor<4>) -> (Tensor<2>, Tensor<1>) {
         let [batch, planes, height, width] = xs.dims();
         assert_eq!(planes, NUM_PLANES, "expected {NUM_PLANES} board planes");
@@ -490,6 +578,7 @@ impl Transformer {
         let board_tokens = xs.permute([0, 2, 3, 1]).reshape([batch, seq_len, planes]);
         let coords = geom
             .coord_features
+            .clone()
             .expand([batch, seq_len, NUM_COORD_FEATURES]);
         // Keep the trunk in 2D [B*S, D] so Burn launches dense 2D GEMMs instead of
         // leaving 3D [B, S, D] matmuls batched with padded row tiles; RmsNorm acts
@@ -499,7 +588,7 @@ impl Transformer {
 
         let mut x = self.input_proj.forward(tokens);
         for block in &self.blocks {
-            x = block.forward(x, batch, seq_len, &geom.pos_x, &geom.pos_y);
+            x = block.forward(x, batch, &geom);
         }
         x = self.final_norm.forward(x);
 
@@ -629,7 +718,7 @@ mod tests {
         let dev = Device::flex();
         let attn = SelfAttention2dRope::new(16, 4, &dev);
         let geom = build_board_geometry(5, 5, &dev, DType::F32);
-        let (cos, sin) = attn.rope_cos_sin(&geom.pos_x, &geom.pos_y, DType::F32);
+        let (cos, sin) = attn.rope_cos_sin(&geom, DType::F32);
 
         // Identical unrotated q and k vectors at every square; after 2D RoPE,
         // q_i . k_j must depend solely on (x_j - x_i, y_j - y_i).
@@ -736,7 +825,7 @@ mod tests {
 
         let dev = Device::flex().autodiff();
         let cfg = tiny_transformer_config();
-        let model = Transformer::new(cfg, &dev);
+        let mut model = Transformer::new(cfg, &dev);
 
         let mut visited = CollectParams(Vec::new());
         model.visit(&mut visited);
@@ -752,54 +841,176 @@ mod tests {
             (Coord::new(2, 0), Piece::new(Player::Black, Type::King)),
             (Coord::new(0, 2), Piece::new(Player::Black, Type::Rook)),
         ]);
-        let xs = boards_to_tensor([(&board_a, Player::White), (&board_b, Player::Black)], &dev);
-        let (ps, vs) = model.forward(xs);
-        let loss = ps.square().mean() + vs.square().mean();
-        let grads = loss.backward();
-        let grad_params = GradientsParams::from_grads(grads, &model);
-
-        for &(id, rank) in &visited.0 {
-            let vals = match rank {
-                1 => grad_params
-                    .get::<1>(id)
-                    .unwrap_or_else(|| panic!("missing 1D gradient for param {id:?}"))
-                    .into_data()
-                    .try_to_vec::<f32>()
-                    .unwrap(),
-                2 => grad_params
-                    .get::<2>(id)
-                    .unwrap_or_else(|| panic!("missing 2D gradient for param {id:?}"))
-                    .into_data()
-                    .try_to_vec::<f32>()
-                    .unwrap(),
-                other => panic!("unexpected Transformer param rank {other} for {id:?}"),
-            };
-            assert!(
-                vals.iter().all(|v| v.is_finite()),
-                "non-finite gradient for param {id:?}"
-            );
-        }
-        for (layer_idx, block) in model.blocks.iter().enumerate() {
-            let gx = grad_params
-                .get::<2>(block.attn.theta_x.id)
-                .unwrap_or_else(|| panic!("missing grad for layer {layer_idx} theta_x"))
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            let gy = grad_params
-                .get::<2>(block.attn.theta_y.id)
-                .unwrap_or_else(|| panic!("missing grad for layer {layer_idx} theta_y"))
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
-            assert!(gx.iter().all(|v| v.is_finite()) && gx.iter().any(|&v| v.abs() > 0.0));
-            assert!(gy.iter().all(|v| v.is_finite()) && gy.iter().any(|&v| v.abs() > 0.0));
-        }
-
-        // Verify an optimizer step updates weights cleanly.
         let mut optim = AdamWConfig::new().init();
-        let updated = optim.step(1e-2, model, grad_params);
-        assert_eq!(updated.config(), cfg);
+
+        // Run two consecutive steps on the same board size to prove autodiff bypasses
+        // RopeCache and updates theta_x/theta_y on every step.
+        for step in 0..2 {
+            let prev_thetas: Vec<(Vec<f32>, Vec<f32>)> = model
+                .blocks
+                .iter()
+                .map(|b| {
+                    (
+                        b.attn.theta_x.val().to_data().try_to_vec::<f32>().unwrap(),
+                        b.attn.theta_y.val().to_data().try_to_vec::<f32>().unwrap(),
+                    )
+                })
+                .collect();
+
+            let xs = boards_to_tensor([(&board_a, Player::White), (&board_b, Player::Black)], &dev);
+            let (ps, vs) = model.forward(xs);
+            let loss = ps.square().mean() + vs.square().mean();
+            let grads = loss.backward();
+            let grad_params = GradientsParams::from_grads(grads, &model);
+
+            if step == 0 {
+                for &(id, rank) in &visited.0 {
+                    let vals = match rank {
+                        1 => grad_params
+                            .get::<1>(id)
+                            .unwrap_or_else(|| panic!("missing 1D gradient for param {id:?}"))
+                            .into_data()
+                            .try_to_vec::<f32>()
+                            .unwrap(),
+                        2 => grad_params
+                            .get::<2>(id)
+                            .unwrap_or_else(|| panic!("missing 2D gradient for param {id:?}"))
+                            .into_data()
+                            .try_to_vec::<f32>()
+                            .unwrap(),
+                        other => panic!("unexpected Transformer param rank {other} for {id:?}"),
+                    };
+                    assert!(
+                        vals.iter().all(|v| v.is_finite()),
+                        "non-finite gradient for param {id:?}"
+                    );
+                }
+            }
+
+            for (layer_idx, block) in model.blocks.iter().enumerate() {
+                assert!(
+                    block.attn.rope_cache.0.lock().unwrap().is_none(),
+                    "step {step} layer {layer_idx} must not populate rope_cache under autodiff"
+                );
+                let gx = grad_params
+                    .get::<2>(block.attn.theta_x.id)
+                    .unwrap_or_else(|| {
+                        panic!("step {step} missing grad for layer {layer_idx} theta_x")
+                    })
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                let gy = grad_params
+                    .get::<2>(block.attn.theta_y.id)
+                    .unwrap_or_else(|| {
+                        panic!("step {step} missing grad for layer {layer_idx} theta_y")
+                    })
+                    .into_data()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                assert!(gx.iter().all(|v| v.is_finite()) && gx.iter().any(|&v| v.abs() > 0.0));
+                assert!(gy.iter().all(|v| v.is_finite()) && gy.iter().any(|&v| v.abs() > 0.0));
+            }
+
+            model = optim.step(1e-2, model, grad_params);
+            assert_eq!(model.config(), cfg);
+
+            for (layer_idx, (block, (prev_tx, prev_ty))) in
+                model.blocks.iter().zip(&prev_thetas).enumerate()
+            {
+                let cur_tx = block
+                    .attn
+                    .theta_x
+                    .val()
+                    .to_data()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                let cur_ty = block
+                    .attn
+                    .theta_y
+                    .val()
+                    .to_data()
+                    .try_to_vec::<f32>()
+                    .unwrap();
+                assert_ne!(
+                    &cur_tx, prev_tx,
+                    "step {step} layer {layer_idx} theta_x did not update"
+                );
+                assert_ne!(
+                    &cur_ty, prev_ty,
+                    "step {step} layer {layer_idx} theta_y did not update"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_transformer_rope_cache_reload_invalidation_and_rect_switch() {
+        let dev = Device::flex();
+        let tf_cfg = tiny_transformer_config();
+        let cfg = NNConfig::Transformer(tf_cfg);
+        let num_moves = moves::all_possible_moves(6, 6).len();
+
+        let mut model_a = PolicyValueNet::new(6, 6, num_moves, cfg, &dev);
+        let model_b = PolicyValueNet::new(6, 6, num_moves, cfg, &dev);
+        let mut save_store = BurnpackStore::from_bytes(None);
+        model_b.save_into_store(&mut save_store).unwrap();
+        let bytes_b = save_store.get_bytes().unwrap();
+
+        let los_alamos = presets::los_alamos();
+        let xs = boards_to_tensor([(&los_alamos, Player::White)], &dev);
+
+        // Warm model_a's RoPE cache before reloading model_b's weights in place.
+        let (before_reload, _) = model_a.forward_flat(xs.clone());
+        let (expected_b, _) = model_b.forward_flat(xs.clone());
+        assert_ne!(before_reload, expected_b);
+
+        let mut load_store = BurnpackStore::from_bytes(Some(bytes_b));
+        let apply = model_a.load_from_store(&mut load_store).unwrap();
+        assert!(apply.unused.is_empty() && apply.missing.is_empty());
+
+        let (after_reload, _) = model_a.forward_flat(xs.clone());
+        let (uncached_clone, _) = model_a.clone().forward_flat(xs);
+        assert_eq!(after_reload, uncached_clone);
+        assert_eq!(after_reload, expected_b);
+        assert_ne!(after_reload, before_reload);
+
+        // Switching 3x4 -> 4x3 keeps seq_len == 12; RopeCache must key on (width, height).
+        let net = Transformer::new(tf_cfg, &dev);
+        let b34 = BoardSquare::<3, 4>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+            (Coord::new(2, 3), Piece::new(Player::Black, Type::King)),
+            (Coord::new(1, 2), Piece::new(Player::White, Type::Knight)),
+        ]);
+        let b43 = BoardSquare::<4, 3>::with_pieces(&[
+            (Coord::new(0, 0), Piece::new(Player::White, Type::King)),
+            (Coord::new(3, 2), Piece::new(Player::Black, Type::King)),
+            (Coord::new(2, 1), Piece::new(Player::Black, Type::Rook)),
+        ]);
+        let xs_34 = boards_to_tensor([(&b34, Player::White)], &dev);
+        let xs_43 = boards_to_tensor([(&b43, Player::White)], &dev);
+
+        let (p34_warm, v34_warm) = net.forward(xs_34.clone());
+        let (p43_cached, v43_cached) = net.forward(xs_43.clone());
+        let (p43_fresh, v43_fresh) = net.clone().forward(xs_43);
+        assert_eq!(
+            p43_cached.into_data().try_to_vec::<f32>().unwrap(),
+            p43_fresh.into_data().try_to_vec::<f32>().unwrap()
+        );
+        assert_eq!(
+            v43_cached.into_data().try_to_vec::<f32>().unwrap(),
+            v43_fresh.into_data().try_to_vec::<f32>().unwrap()
+        );
+
+        let (p34_again, v34_again) = net.forward(xs_34);
+        assert_eq!(
+            p34_again.into_data().try_to_vec::<f32>().unwrap(),
+            p34_warm.into_data().try_to_vec::<f32>().unwrap()
+        );
+        assert_eq!(
+            v34_again.into_data().try_to_vec::<f32>().unwrap(),
+            v34_warm.into_data().try_to_vec::<f32>().unwrap()
+        );
     }
 
     #[test]

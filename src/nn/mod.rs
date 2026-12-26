@@ -311,7 +311,7 @@ impl PolicyValueNet {
     ) -> Result<ApplyResult, S::Error> {
         match &mut self.inner {
             PolicyValueNetInner::ResNet(m) => m.load_from(store),
-            PolicyValueNetInner::Transformer(m) => m.load_from(store),
+            PolicyValueNetInner::Transformer(m) => m.load_from_store(store),
         }
     }
 
