@@ -2,7 +2,7 @@ use super::NUM_PLANES;
 use super::config::TransformerConfig;
 use crate::moves;
 use burn::module::{Module, Param};
-use burn::nn::{Linear, LinearConfig, RmsNorm, RmsNormConfig};
+use burn::nn::{Initializer, Linear, LinearConfig};
 use burn::store::{ApplyResult, ModuleSnapshot, ModuleStore};
 use burn::tensor::activation;
 use burn::tensor::{DType, Device, Int, Tensor, TensorData};
@@ -13,6 +13,7 @@ use std::sync::Mutex;
 const NUM_COORD_FEATURES: usize = 4;
 const INPUT_TOKEN_DIM: usize = NUM_PLANES + NUM_COORD_FEATURES;
 const ROPE_FREQ_BASE: f32 = 100.0;
+const RMS_NORM_EPS: f32 = 1e-5;
 
 #[derive(Clone, Debug)]
 struct CachedGeometry {
@@ -395,6 +396,28 @@ impl SwiGluFfn {
 }
 
 #[derive(Module, Debug)]
+struct RmsNorm {
+    gamma: Param<Tensor<1>>,
+}
+
+impl RmsNorm {
+    fn new(d_model: usize, device: &Device) -> Self {
+        Self {
+            gamma: Initializer::Ones.init([d_model], device),
+        }
+    }
+
+    fn forward(&self, x: Tensor<2>) -> Tensor<2> {
+        debug_assert_eq!(x.dims()[1], self.gamma.dims()[0]);
+        // Keep RMS reduction in the tensor's native dtype (F32 in training, BF16 in inference)
+        // rather than casting to F32 and back: BF16 shares F32's 8-bit exponent range so
+        // squaring and adding epsilon stays well-conditioned while letting Burn fuse the norm ops.
+        let rms = (x.clone().square().mean_dim(1) + RMS_NORM_EPS).sqrt();
+        (x / rms) * self.gamma.val().unsqueeze()
+    }
+}
+
+#[derive(Module, Debug)]
 struct TransformerBlock {
     attn_norm: RmsNorm,
     attn: SelfAttention2dRope,
@@ -406,9 +429,9 @@ impl TransformerBlock {
     fn new(config: TransformerConfig, device: &Device) -> Self {
         let d_model = config.d_model().get();
         Self {
-            attn_norm: RmsNormConfig::new(d_model).init(device),
+            attn_norm: RmsNorm::new(d_model, device),
             attn: SelfAttention2dRope::new(d_model, config.num_heads().get(), device),
-            ffn_norm: RmsNormConfig::new(d_model).init(device),
+            ffn_norm: RmsNorm::new(d_model, device),
             ffn: SwiGluFfn::new(d_model, config.ffn_dim().get(), device),
         }
     }
@@ -514,7 +537,7 @@ impl Transformer {
         Self {
             input_proj: LinearConfig::new(INPUT_TOKEN_DIM, d_model).init(device),
             blocks,
-            final_norm: RmsNormConfig::new(d_model).init(device),
+            final_norm: RmsNorm::new(d_model, device),
             policy_head: BilinearPolicyHead::new(d_model, config.policy_head_dim().get(), device),
             value_head: AttentionPoolValueHead::new(d_model, config.value_head_dim().get(), device),
             geometry_cache: BoardGeometryCache::new(),
@@ -1052,6 +1075,9 @@ mod tests {
                 "unexpected tensor key prefix in Transformer burnpack: {name}"
             );
         }
+        assert!(names.contains(&"blocks.0.attn_norm.gamma"));
+        assert!(names.contains(&"blocks.0.ffn_norm.gamma"));
+        assert!(names.contains(&"final_norm.gamma"));
         assert!(names.contains(&"blocks.0.attn.qkv_proj.weight"));
         assert!(names.contains(&"blocks.0.ffn.gate_up_proj.weight"));
         assert!(names.contains(&"policy_head.from_to_proj.weight"));
@@ -1201,5 +1227,63 @@ mod tests {
         let mut optim = AdamWConfig::new().init();
         let updated = optim.step(1e-3, train_model, grads);
         assert_eq!(updated.config(), cfg);
+    }
+
+    #[test]
+    fn test_rms_norm_f32_bf16_parity_and_zero_row() {
+        let dev = Device::flex();
+        let gamma = [0.5f32, 1.0, 1.5, 2.0];
+        let mut norm = RmsNorm::new(4, &dev);
+        assert_eq!(
+            norm.gamma.val().to_data().try_to_vec::<f32>().unwrap(),
+            vec![1.0; 4]
+        );
+        norm.gamma = Param::from_data(TensorData::new(gamma.to_vec(), [4]), &dev);
+
+        let rows: [[f32; 4]; 3] = [
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, -2.0, 3.0, -4.0],
+            [100.0, -200.0, 50.0, 150.0],
+        ];
+        let flat: Vec<f32> = rows.iter().flatten().copied().collect();
+        let expected: Vec<f32> = rows
+            .iter()
+            .flat_map(|row| {
+                let mean_sq = row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32;
+                let rms = (mean_sq + RMS_NORM_EPS).sqrt();
+                row.iter().zip(gamma).map(move |(&v, g)| (v / rms) * g)
+            })
+            .collect();
+
+        let x_f32 = Tensor::<2>::from_data(TensorData::new(flat.clone(), [3, 4]), &dev);
+        let out_f32 = norm.forward(x_f32);
+        assert_eq!(out_f32.dtype(), DType::F32);
+        let got_f32 = out_f32.into_data().try_to_vec::<f32>().unwrap();
+        for (i, (&want, &got)) in expected.iter().zip(&got_f32).enumerate() {
+            assert!(
+                got.is_finite() && (want - got).abs() <= 1e-5,
+                "f32 mismatch at {i}: expected {want}, got {got}"
+            );
+        }
+        assert_eq!(&got_f32[..4], &[0.0; 4]);
+
+        let bf16_norm = RmsNorm {
+            gamma: Param::from_tensor(norm.gamma.val().cast(DType::BF16)),
+        };
+        let x_bf16 = Tensor::<2>::from_data(TensorData::new(flat, [3, 4]), (&dev, DType::BF16));
+        let out_bf16 = bf16_norm.forward(x_bf16);
+        assert_eq!(out_bf16.dtype(), DType::BF16);
+        let got_bf16 = out_bf16
+            .cast(DType::F32)
+            .into_data()
+            .try_to_vec::<f32>()
+            .unwrap();
+        for (i, (&want, &got)) in got_f32.iter().zip(&got_bf16).enumerate() {
+            assert!(
+                got.is_finite() && (want - got).abs() <= 2e-2,
+                "bf16 mismatch at {i}: f32={want}, bf16={got}"
+            );
+        }
+        assert_eq!(&got_bf16[..4], &[0.0; 4]);
     }
 }
