@@ -240,7 +240,9 @@ impl Clone for RopeCache {
 
 #[derive(Module, Debug)]
 struct SelfAttention2dRope {
-    qkv_proj: Linear,
+    q_proj: Linear,
+    k_proj: Linear,
+    v_proj: Linear,
     o_proj: Linear,
     theta_x: Param<Tensor<2>>,
     theta_y: Param<Tensor<2>>,
@@ -267,14 +269,19 @@ impl SelfAttention2dRope {
             }
         }
 
+        let proj = || {
+            LinearConfig::new(d_model, d_model)
+                .with_bias(false)
+                .init(device)
+        };
         Self {
-            // Fuse Q, K, and V into a single projection so one dense 2D GEMM computes all three.
-            qkv_proj: LinearConfig::new(d_model, 3 * d_model)
-                .with_bias(false)
-                .init(device),
-            o_proj: LinearConfig::new(d_model, d_model)
-                .with_bias(false)
-                .init(device),
+            // Keep Q, K, and V as separate 2D projections: [B*S, D] GEMMs already saturate
+            // the GPU, whereas a combined 3*D projection plus chunk() forces extra slice
+            // copies out of a wider buffer before head reshaping.
+            q_proj: proj(),
+            k_proj: proj(),
+            v_proj: proj(),
+            o_proj: proj(),
             theta_x: Param::from_data(TensorData::new(tx, [num_heads, half_dim]), device),
             theta_y: Param::from_data(TensorData::new(ty, [num_heads, half_dim]), device),
             rope_cache: RopeCache::new(),
@@ -330,20 +337,13 @@ impl SelfAttention2dRope {
         let head_dim = half_dim * 2;
         let dtype = x.dtype();
 
-        let [q, k, v]: [Tensor<2>; 3] = self
-            .qkv_proj
-            .forward(x)
-            .chunk(3, 1)
-            .try_into()
-            .expect("qkv_proj splits into 3 chunks");
-
         let to_heads = |t: Tensor<2>| {
             t.reshape([batch, seq_len, num_heads, head_dim])
                 .swap_dims(1, 2)
         };
-        let q = to_heads(q);
-        let k = to_heads(k);
-        let v = to_heads(v);
+        let q = to_heads(self.q_proj.forward(x.clone()));
+        let k = to_heads(self.k_proj.forward(x.clone()));
+        let v = to_heads(self.v_proj.forward(x));
 
         let (cos, sin) = self.rope_cos_sin(geom, dtype);
         let q =
@@ -367,17 +367,23 @@ impl SelfAttention2dRope {
 
 #[derive(Module, Debug)]
 struct SwiGluFfn {
-    gate_up_proj: Linear,
+    gate_proj: Linear,
+    up_proj: Linear,
     down_proj: Linear,
 }
 
 impl SwiGluFfn {
     fn new(d_model: usize, ffn_dim: usize, device: &Device) -> Self {
-        Self {
-            // Fuse SwiGLU gate and up projections into one dense 2D GEMM.
-            gate_up_proj: LinearConfig::new(d_model, 2 * ffn_dim)
+        let proj = || {
+            LinearConfig::new(d_model, ffn_dim)
                 .with_bias(false)
-                .init(device),
+                .init(device)
+        };
+        Self {
+            // Keep gate and up as separate 2D projections: [B*S, D] GEMMs already saturate
+            // the GPU, and contiguous outputs let Burn fuse silu(gate) * up with zero slice copies.
+            gate_proj: proj(),
+            up_proj: proj(),
             down_proj: LinearConfig::new(ffn_dim, d_model)
                 .with_bias(false)
                 .init(device),
@@ -385,12 +391,8 @@ impl SwiGluFfn {
     }
 
     fn forward(&self, x: Tensor<2>) -> Tensor<2> {
-        let [gate, up]: [Tensor<2>; 2] = self
-            .gate_up_proj
-            .forward(x)
-            .chunk(2, 1)
-            .try_into()
-            .expect("gate_up_proj splits into 2 halves");
+        let gate = self.gate_proj.forward(x.clone());
+        let up = self.up_proj.forward(x);
         self.down_proj.forward(activation::silu(gate) * up)
     }
 }
@@ -1078,8 +1080,11 @@ mod tests {
         assert!(names.contains(&"blocks.0.attn_norm.gamma"));
         assert!(names.contains(&"blocks.0.ffn_norm.gamma"));
         assert!(names.contains(&"final_norm.gamma"));
-        assert!(names.contains(&"blocks.0.attn.qkv_proj.weight"));
-        assert!(names.contains(&"blocks.0.ffn.gate_up_proj.weight"));
+        assert!(names.contains(&"blocks.0.attn.q_proj.weight"));
+        assert!(names.contains(&"blocks.0.attn.k_proj.weight"));
+        assert!(names.contains(&"blocks.0.attn.v_proj.weight"));
+        assert!(names.contains(&"blocks.0.ffn.gate_proj.weight"));
+        assert!(names.contains(&"blocks.0.ffn.up_proj.weight"));
         assert!(names.contains(&"policy_head.from_to_proj.weight"));
         assert!(names.contains(&"blocks.0.attn.theta_x"));
         assert!(names.contains(&"blocks.0.attn.theta_y"));
