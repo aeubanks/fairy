@@ -49,6 +49,7 @@ type PendingBatch<Req, Resp> = (usize, Vec<Req>, Vec<Arc<ReplySlot<Resp>>>);
 struct QueueState<Req, Resp> {
     queues: Vec<VecDeque<PendingRequest<Req, Resp>>>,
     active_workers: usize,
+    in_flight_workers: usize,
     closed: bool,
     worker_panicked: bool,
     wake_requested: bool,
@@ -72,32 +73,21 @@ impl<Req, Resp> QueueState<Req, Resp> {
         (model_id, reqs, replies)
     }
 
-    fn drain_full_model_batch(
+    fn drain_model_batch(
         &mut self,
+        min_len: usize,
         max_batch_size: usize,
         start_model: &mut usize,
     ) -> Option<PendingBatch<Req, Resp>> {
         let num_models = self.queues.len();
         for offset in 0..num_models {
             let model_id = (*start_model + offset) % num_models;
-            if self.queues[model_id].len() >= max_batch_size {
+            if self.queues[model_id].len() >= min_len {
                 *start_model = (model_id + 1) % num_models;
                 return Some(self.drain_up_to(model_id, max_batch_size));
             }
         }
         None
-    }
-
-    fn drain_all_non_empty(
-        &mut self,
-        max_batch_size: usize,
-        out: &mut VecDeque<PendingBatch<Req, Resp>>,
-    ) {
-        for model_id in 0..self.queues.len() {
-            if !self.queues[model_id].is_empty() {
-                out.push_back(self.drain_up_to(model_id, max_batch_size));
-            }
-        }
     }
 
     fn drain_all_replies(&mut self) -> Vec<Arc<ReplySlot<Resp>>> {
@@ -133,6 +123,7 @@ impl<Req, Resp> BatchQueue<Req, Resp> {
             state: Mutex::new(QueueState {
                 queues: (0..num_models).map(|_| VecDeque::new()).collect(),
                 active_workers: num_workers,
+                in_flight_workers: 0,
                 closed: false,
                 worker_panicked: false,
                 wake_requested: false,
@@ -177,23 +168,17 @@ impl<Req, Resp> BatchQueue<Req, Resp> {
 
 struct BatchGuard<'a, Req, Resp> {
     queue: &'a BatchQueue<Req, Resp>,
-    batches: VecDeque<PendingBatch<Req, Resp>>,
-    in_flight_replies: Option<Vec<Arc<ReplySlot<Resp>>>>,
-    ready_replies: Option<Vec<Arc<ReplySlot<Resp>>>>,
+    current_replies: Option<Vec<Arc<ReplySlot<Resp>>>>,
+    next_replies: Option<Vec<Arc<ReplySlot<Resp>>>>,
 }
 
 impl<Req, Resp> Drop for BatchGuard<'_, Req, Resp> {
     fn drop(&mut self) {
-        for slot in [&mut self.ready_replies, &mut self.in_flight_replies] {
+        for slot in [&mut self.current_replies, &mut self.next_replies] {
             if let Some(replies) = slot.take() {
                 for reply in replies {
                     reply.deliver(Err(Stopped));
                 }
-            }
-        }
-        for (_, _, replies) in self.batches.drain(..) {
-            for reply in replies {
-                reply.deliver(Err(Stopped));
             }
         }
         if std::thread::panicking() {
@@ -245,66 +230,65 @@ impl<Req, Resp> BatchServer<Req, Resp> {
         self.serve_until_pipelined(|| false, submit, finish);
     }
 
-    pub(crate) fn serve_until_pipelined<InFlight>(
-        &mut self,
-        mut should_pause: impl FnMut() -> bool,
-        mut submit: impl FnMut(usize, &[Req]) -> InFlight,
-        mut finish: impl FnMut(InFlight) -> Vec<Resp>,
-    ) {
-        let mut guard = BatchGuard {
-            queue: &self.queue,
-            batches: VecDeque::new(),
-            in_flight_replies: None,
-            ready_replies: None,
-        };
-        let mut next_model = 0usize;
-        let mut deadline: Option<Instant> = None;
+    fn next_batch(
+        &self,
+        next_model: &mut usize,
+        in_flight_workers: usize,
+        should_pause: &mut impl FnMut() -> bool,
+    ) -> Option<PendingBatch<Req, Resp>> {
+        // Bound waiting by flush_timeout when a batch is already in flight so idle free
+        // workers never delay finishing and waking the in-flight batch indefinitely.
+        let mut deadline =
+            (in_flight_workers > 0).then(|| Instant::now() + self.queue.flush_timeout);
 
         loop {
             // Clear wake_requested before checking should_pause() without holding queue lock.
             {
                 let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.closed {
-                    return;
+                    return None;
                 }
                 state.wake_requested = false;
             }
 
             if should_pause() {
-                return;
+                return None;
             }
 
             let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.closed {
-                    return;
+                    return None;
                 }
                 if state.wake_requested {
                     break;
                 }
 
                 // (a) Any model queue reached max_batch_size -> flush that model's batch.
-                if let Some(batch) =
-                    state.drain_full_model_batch(self.queue.max_batch_size, &mut next_model)
-                {
-                    deadline = None;
-                    guard.batches.push_back(batch);
-                    break;
+                if let Some(batch) = state.drain_model_batch(
+                    self.queue.max_batch_size,
+                    self.queue.max_batch_size,
+                    next_model,
+                ) {
+                    return Some(batch);
                 }
 
-                // (b) All remaining active workers are waiting -> flush all non-empty model queues.
+                // Workers blocked in the in-flight batch cannot submit again until finish()
+                // delivers their replies, so only the remaining live workers can form the next batch.
+                debug_assert!(state.active_workers >= in_flight_workers);
+                let free_workers = state.active_workers.saturating_sub(in_flight_workers);
                 let total_pending = state.total_pending();
-                if total_pending > 0 && total_pending >= state.active_workers {
-                    deadline = None;
-                    state.drain_all_non_empty(self.queue.max_batch_size, &mut guard.batches);
-                    break;
+
+                // (b) All remaining free workers are waiting -> flush a non-empty model queue.
+                if total_pending > 0 && total_pending >= free_workers {
+                    return state.drain_model_batch(1, self.queue.max_batch_size, next_model);
                 }
 
-                if state.active_workers == 0 {
-                    return;
+                if free_workers == 0 {
+                    return None;
                 }
 
-                if total_pending == 0 {
+                if total_pending == 0 && in_flight_workers == 0 {
                     deadline = None;
                     state = self
                         .queue
@@ -314,75 +298,85 @@ impl<Req, Resp> BatchServer<Req, Resp> {
                     continue;
                 }
 
-                // (c) Partial batch pending -> wait until flush_timeout expires.
+                // (c) Partial batch pending (or collecting next batch while one is in flight) ->
+                // wait until flush_timeout expires.
                 let batch_deadline =
                     *deadline.get_or_insert_with(|| Instant::now() + self.queue.flush_timeout);
                 let remaining = batch_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    deadline = None;
-                    state.drain_all_non_empty(self.queue.max_batch_size, &mut guard.batches);
-                    break;
+                    return state.drain_model_batch(1, self.queue.max_batch_size, next_model);
                 }
 
+                // Publish in_flight_workers only while parked so the final free worker's infer()
+                // wakes this wait immediately when total_pending + in_flight_workers == active_workers.
+                state.in_flight_workers = in_flight_workers;
                 let (next_state, wait_res) = self
                     .queue
                     .server_cv
                     .wait_timeout(state, remaining)
                     .unwrap_or_else(|e| e.into_inner());
                 state = next_state;
+                state.in_flight_workers = 0;
                 if wait_res.timed_out() {
                     // Force timeout flush on next iteration after re-checking closed/wake/(a)/(b).
                     deadline = Some(Instant::now());
                 }
             }
-            drop(state);
+        }
+    }
 
-            let Some((mut in_flight_model_id, first_reqs, first_replies)) =
-                guard.batches.pop_front()
-            else {
-                continue;
-            };
-            guard.in_flight_replies = Some(first_replies);
-            let mut in_flight = submit(in_flight_model_id, &first_reqs);
+    pub(crate) fn serve_until_pipelined<InFlight>(
+        &mut self,
+        mut should_pause: impl FnMut() -> bool,
+        mut submit: impl FnMut(usize, &[Req]) -> InFlight,
+        mut finish: impl FnMut(InFlight) -> Vec<Resp>,
+    ) {
+        let mut guard = BatchGuard {
+            queue: &self.queue,
+            current_replies: None,
+            next_replies: None,
+        };
+        let mut next_model = 0usize;
+
+        while let Some((mut cur_model_id, first_reqs, first_replies)) =
+            self.next_batch(&mut next_model, 0, &mut should_pause)
+        {
+            let mut cur_workers = first_replies.len();
+            guard.current_replies = Some(first_replies);
+            let mut current = submit(cur_model_id, &first_reqs);
             drop(first_reqs);
 
             loop {
-                let resps = finish(in_flight);
-                let expected = guard.in_flight_replies.as_ref().unwrap().len();
+                // Submit the next batch before finishing the in-flight batch so host graph
+                // enqueue overlaps GPU execution instead of serializing behind synchronization.
+                let next = self
+                    .next_batch(&mut next_model, cur_workers, &mut should_pause)
+                    .map(|(next_model_id, next_reqs, next_replies)| {
+                        let next_workers = next_replies.len();
+                        guard.next_replies = Some(next_replies);
+                        let next_in_flight = submit(next_model_id, &next_reqs);
+                        drop(next_reqs);
+                        (next_model_id, next_workers, next_in_flight)
+                    });
+
+                let resps = finish(current);
                 assert_eq!(
                     resps.len(),
-                    expected,
-                    "finish returned {} responses for {} requests (model_id={in_flight_model_id})",
+                    cur_workers,
+                    "finish returned {} responses for {} requests (model_id={cur_model_id})",
                     resps.len(),
-                    expected
+                    cur_workers
                 );
-                guard.ready_replies = guard.in_flight_replies.take();
+                for (reply, resp) in guard.current_replies.take().unwrap().into_iter().zip(resps) {
+                    reply.deliver(Ok(resp));
+                }
 
-                let next_batch = guard.batches.pop_front().or_else(|| {
-                    if should_pause() {
-                        return None;
-                    }
-                    let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if state.closed {
-                        return None;
-                    }
-                    state.drain_full_model_batch(self.queue.max_batch_size, &mut next_model)
-                });
-
-                if let Some((next_model_id, next_reqs, next_replies)) = next_batch {
-                    guard.in_flight_replies = Some(next_replies);
-                    in_flight_model_id = next_model_id;
-                    in_flight = submit(next_model_id, &next_reqs);
-                    for (reply, resp) in guard.ready_replies.take().unwrap().into_iter().zip(resps)
-                    {
-                        reply.deliver(Ok(resp));
-                    }
-                    drop(next_reqs);
+                if let Some((next_model_id, next_workers, next_in_flight)) = next {
+                    guard.current_replies = guard.next_replies.take();
+                    cur_model_id = next_model_id;
+                    cur_workers = next_workers;
+                    current = next_in_flight;
                 } else {
-                    for (reply, resp) in guard.ready_replies.take().unwrap().into_iter().zip(resps)
-                    {
-                        reply.deliver(Ok(resp));
-                    }
                     break;
                 }
             }
@@ -421,7 +415,7 @@ impl<Req, Resp> BatchWorker<Req, Resp> {
             let total_pending = state.total_pending();
             total_pending == 1
                 || state.queues[model_id].len() >= self.queue.max_batch_size
-                || total_pending >= state.active_workers
+                || total_pending.saturating_add(state.in_flight_workers) >= state.active_workers
         };
         if should_notify {
             self.queue.server_cv.notify_one();
@@ -464,12 +458,18 @@ impl<Req, Resp> Drop for BatchWorker<Req, Resp> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(5);
 
     fn wait_until_pending<Req, Resp>(queue: &BatchQueue<Req, Resp>, target: usize) {
         while queue.state.lock().unwrap().total_pending() < target {
+            std::thread::yield_now();
+        }
+    }
+
+    fn wait_until_in_flight<Req, Resp>(queue: &BatchQueue<Req, Resp>, target: usize) {
+        while queue.state.lock().unwrap().in_flight_workers < target {
             std::thread::yield_now();
         }
     }
@@ -500,24 +500,14 @@ mod tests {
 
         let started = Instant::now();
         let mut recorded_batches = Vec::new();
-        let release_idle = Barrier::new(3);
+        let release_idle = Barrier::new(2);
 
         std::thread::scope(|s| {
-            let h0 = s.spawn(|| {
-                let worker = w0;
-                let res = worker.infer(0, 10);
-                release_idle.wait();
-                res
-            });
-            let h1 = s.spawn(|| {
-                let worker = w1;
-                let res = worker.infer(0, 20);
-                release_idle.wait();
-                res
-            });
+            let h0 = s.spawn(move || w0.infer(0, 10));
+            let h1 = s.spawn(move || w1.infer(0, 20));
             let h2 = s.spawn(|| {
                 let worker = w2;
-                // Stay alive without submitting until the first max_batch_size flush completes.
+                // Stay alive without submitting until the first max_batch_size flush fires.
                 release_idle.wait();
                 worker.infer(1, 30)
             });
@@ -529,6 +519,9 @@ mod tests {
             server.serve_all(|model_id, reqs| {
                 assert!(reqs.len() <= 2);
                 recorded_batches.push((model_id, reqs.len()));
+                if model_id == 0 && reqs.len() == 2 {
+                    release_idle.wait();
+                }
                 reqs.iter().map(|x| x + model_id * 1000 + 1).collect()
             });
 
@@ -590,19 +583,19 @@ mod tests {
         let (mut server, workers) = BatchQueue::<usize, usize>::channel(2, 4, 8, LONG_TIMEOUT);
         let started = Instant::now();
         let mut model_counts = [0usize; 2];
-        let round_barrier = Barrier::new(4);
+        let start_barrier = Barrier::new(4);
 
         std::thread::scope(|s| {
             let handles: Vec<_> = workers
                 .into_iter()
                 .enumerate()
                 .map(|(id, worker)| {
-                    let round_barrier = &round_barrier;
+                    let start_barrier = &start_barrier;
                     let model_id = id % 2;
                     s.spawn(move || {
                         let mut out = Vec::new();
+                        start_barrier.wait();
                         for round in 0..3 {
-                            round_barrier.wait();
                             out.push(worker.infer(model_id, round * 100 + id).unwrap());
                         }
                         out
@@ -840,14 +833,14 @@ mod tests {
 
     #[test]
     fn test_pipelined_overlap_ordering_and_pause() {
-        // Part 1: When 2 full batches are queued, submit(1) happens-before wake(0) and
-        // wake(0) happens-before finish(1).
+        // Part 1: submit(1) happens-before finish(0) happens-before wake(0) happens-before finish(1).
         let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 4, 2, LONG_TIMEOUT);
-        let queue = Arc::clone(&server.queue);
         let batch_1_workers = workers.split_off(2);
         let allow_batch_1 = Barrier::new(3);
         let batch_1_submitted = AtomicBool::new(false);
-        let batch_0_woken = Barrier::new(3);
+        let batch_0_finished = AtomicBool::new(false);
+        let batch_0_woken = AtomicUsize::new(0);
+        let started = Instant::now();
         let mut submit_calls = 0usize;
         let mut finish_calls = 0usize;
 
@@ -857,6 +850,7 @@ mod tests {
                 .enumerate()
                 .map(|(i, worker)| {
                     let batch_1_submitted = &batch_1_submitted;
+                    let batch_0_finished = &batch_0_finished;
                     let batch_0_woken = &batch_0_woken;
                     s.spawn(move || {
                         let res = worker.infer(0, i);
@@ -864,7 +858,11 @@ mod tests {
                             batch_1_submitted.load(Ordering::Acquire),
                             "batch 1 must be submitted before batch 0 wakes"
                         );
-                        batch_0_woken.wait();
+                        assert!(
+                            batch_0_finished.load(Ordering::Acquire),
+                            "finish(0) must complete before batch 0 wakes"
+                        );
+                        batch_0_woken.fetch_add(1, Ordering::AcqRel);
                         res
                     })
                 })
@@ -889,6 +887,10 @@ mod tests {
                     if batch_idx == 0 {
                         allow_batch_1.wait();
                     } else if batch_idx == 1 {
+                        assert!(
+                            !batch_0_finished.load(Ordering::Acquire),
+                            "submit(1) must run before finish(0)"
+                        );
                         batch_1_submitted.store(true, Ordering::Release);
                     }
                     (batch_idx, reqs.to_vec())
@@ -896,9 +898,17 @@ mod tests {
                 |(batch_idx, reqs)| {
                     finish_calls += 1;
                     if batch_idx == 0 {
-                        wait_until_pending(&queue, 2);
+                        assert!(
+                            batch_1_submitted.load(Ordering::Acquire),
+                            "submit(1) must happen before finish(0)"
+                        );
+                        batch_0_finished.store(true, Ordering::Release);
                     } else if batch_idx == 1 {
-                        batch_0_woken.wait();
+                        assert_eq!(
+                            batch_0_woken.load(Ordering::Acquire),
+                            2,
+                            "batch 0 workers must wake before finish(1)"
+                        );
                     }
                     reqs.into_iter().map(|x| x + 100).collect()
                 },
@@ -913,17 +923,21 @@ mod tests {
             }
         });
 
+        assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(submit_calls, 2);
         assert_eq!(finish_calls, 2);
         assert!(!server.worker_panicked());
 
-        // Part 2: should_pause() == true prevents launching queued batch 1, wakes batch 0,
-        // and preserves batch 1 in the queue for resume.
+        // Part 2: pause + notify_server() wakes next_batch out of wait_timeout without launching
+        // batch 1, delivers batch 0, and preserves batch 1 in the queue for resume.
         let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 4, 2, LONG_TIMEOUT);
         let queue = Arc::clone(&server.queue);
-        let batch_1_workers = workers.split_off(2);
-        let allow_batch_1 = Barrier::new(3);
+        let mut batch_1_workers = workers.split_off(2);
+        let w2 = batch_1_workers.remove(0);
+        let w3 = batch_1_workers.remove(0);
+        let allow_batch_1 = Barrier::new(2);
         let pause = AtomicBool::new(false);
+        let started = Instant::now();
         let mut submit_calls = 0usize;
         let mut finish_calls = 0usize;
 
@@ -933,43 +947,39 @@ mod tests {
                 .enumerate()
                 .map(|(i, worker)| s.spawn(move || worker.infer(0, 10 + i)))
                 .collect();
-            let batch_1_handles: Vec<_> = batch_1_workers
-                .into_iter()
-                .enumerate()
-                .map(|(i, worker)| {
-                    let allow_batch_1 = &allow_batch_1;
-                    s.spawn(move || {
-                        allow_batch_1.wait();
-                        worker.infer(0, 12 + i)
-                    })
-                })
-                .collect();
+            let h2 = s.spawn(|| {
+                let worker = w2;
+                wait_until_in_flight(&queue, 2);
+                pause.store(true, Ordering::Release);
+                worker.notify_server();
+                allow_batch_1.wait();
+                worker.infer(0, 12)
+            });
+            let h3 = s.spawn(|| {
+                let worker = w3;
+                allow_batch_1.wait();
+                worker.infer(0, 13)
+            });
 
             server.serve_until_pipelined(
                 || pause.load(Ordering::Acquire),
                 |_, reqs| {
-                    let batch_idx = submit_calls;
                     submit_calls += 1;
-                    if batch_idx == 0 {
-                        allow_batch_1.wait();
-                    }
-                    (batch_idx, reqs.to_vec())
+                    reqs.to_vec()
                 },
-                |(batch_idx, reqs)| {
+                |reqs| {
                     finish_calls += 1;
-                    if batch_idx == 0 {
-                        wait_until_pending(&queue, 2);
-                        pause.store(true, Ordering::Release);
-                    }
                     reqs.into_iter().map(|x| x + 100).collect()
                 },
             );
 
+            assert!(started.elapsed() < Duration::from_secs(2));
             assert_eq!(submit_calls, 1);
             assert_eq!(finish_calls, 1);
             for (i, h) in batch_0_handles.into_iter().enumerate() {
                 assert_eq!(h.join().unwrap(), Ok(110 + i));
             }
+            wait_until_pending(&queue, 2);
             assert_eq!(queue.state.lock().unwrap().total_pending(), 2);
 
             pause.store(false, Ordering::Release);
@@ -984,9 +994,8 @@ mod tests {
                 },
             );
 
-            for (i, h) in batch_1_handles.into_iter().enumerate() {
-                assert_eq!(h.join().unwrap(), Ok(112 + i));
-            }
+            assert_eq!(h2.join().unwrap(), Ok(112));
+            assert_eq!(h3.join().unwrap(), Ok(113));
         });
 
         assert_eq!(submit_calls, 2);
@@ -996,8 +1005,8 @@ mod tests {
 
     #[test]
     fn test_pipelined_panic_safety() {
-        // Case 1: Panic inside submit(k+1) while batch k is in ready_replies,
-        // batch k+1 is in in_flight_replies, and another worker is queued.
+        // Case 1: Panic inside submit(1) while batch 0 is in current_replies,
+        // batch 1 is in next_replies, and a 5th worker is queued.
         let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 5, 2, LONG_TIMEOUT);
         let queue = Arc::clone(&server.queue);
         let rest_workers = workers.split_off(2);
@@ -1025,15 +1034,13 @@ mod tests {
                         submit_calls += 1;
                         if batch_idx == 0 {
                             allow_rest.wait();
+                            wait_until_pending(&queue, 3);
                             reqs.to_vec()
                         } else {
-                            panic!("simulated submit(k+1) panic");
+                            panic!("simulated submit(1) panic");
                         }
                     },
-                    |reqs| {
-                        wait_until_pending(&queue, 3);
-                        reqs
-                    },
+                    |reqs| reqs,
                 );
             }));
             assert!(res.is_err());
@@ -1043,11 +1050,12 @@ mod tests {
             }
         });
 
-        // Case 2: Panic inside finish wakes both in-flight and queued workers with Err(Stopped).
-        let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 4, 2, LONG_TIMEOUT);
+        // Case 2: Panic inside finish(0) after submit(1) has already launched wakes both
+        // in-flight batches and queued workers with Err(Stopped).
+        let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 5, 2, LONG_TIMEOUT);
         let queue = Arc::clone(&server.queue);
-        let batch_1_workers = workers.split_off(2);
-        let allow_batch_1 = Barrier::new(3);
+        let rest_workers = workers.split_off(2);
+        let allow_rest = Barrier::new(4);
 
         std::thread::scope(|s| {
             let mut handles: Vec<_> = workers
@@ -1055,31 +1063,274 @@ mod tests {
                 .enumerate()
                 .map(|(i, worker)| s.spawn(move || worker.infer(0, i)))
                 .collect();
-            handles.extend(batch_1_workers.into_iter().enumerate().map(|(i, worker)| {
-                let allow_batch_1 = &allow_batch_1;
+            handles.extend(rest_workers.into_iter().enumerate().map(|(i, worker)| {
+                let allow_rest = &allow_rest;
                 s.spawn(move || {
-                    allow_batch_1.wait();
+                    allow_rest.wait();
                     worker.infer(0, i + 2)
                 })
             }));
 
+            let mut submit_calls = 0usize;
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 server.serve_all_pipelined(
                     |_, reqs| {
-                        allow_batch_1.wait();
+                        let batch_idx = submit_calls;
+                        submit_calls += 1;
+                        if batch_idx == 0 {
+                            allow_rest.wait();
+                            wait_until_pending(&queue, 3);
+                        }
                         reqs.to_vec()
                     },
                     |_reqs| -> Vec<usize> {
-                        wait_until_pending(&queue, 2);
-                        panic!("simulated finish panic");
+                        panic!("simulated finish(0) panic");
                     },
                 );
             }));
             assert!(res.is_err());
+            assert_eq!(submit_calls, 2);
 
             for handle in handles {
                 assert_eq!(handle.join().unwrap(), Err(Stopped));
             }
         });
+    }
+
+    #[test]
+    fn test_pipelined_free_worker_bounds() {
+        // w <= b: zero free workers left while batch is in flight -> immediate finish without stall.
+        for (num_workers, max_batch_size) in [(1usize, 1usize), (2, 2)] {
+            let (mut server, workers) =
+                BatchQueue::<usize, usize>::channel(1, num_workers, max_batch_size, LONG_TIMEOUT);
+            let started = Instant::now();
+            std::thread::scope(|s| {
+                let handles: Vec<_> = workers
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, worker)| {
+                        s.spawn(move || {
+                            let a = worker.infer(0, i).unwrap();
+                            let b = worker.infer(0, i + 10).unwrap();
+                            (a, b)
+                        })
+                    })
+                    .collect();
+
+                server.serve_all_pipelined(
+                    |_, reqs| reqs.to_vec(),
+                    |reqs| reqs.into_iter().map(|x| x * 2).collect(),
+                );
+
+                for (i, h) in handles.into_iter().enumerate() {
+                    assert_eq!(h.join().unwrap(), (i * 2, (i + 10) * 2));
+                }
+            });
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+
+        // b < w < 2*b with free_workers >= 2: the second free worker wakes parked next_batch
+        // solely via total_pending + in_flight_workers >= active_workers (total_pending == 2 < b),
+        // submitting partial batch 1 strictly before finish(0) without waiting for LONG_TIMEOUT.
+        let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 5, 3, LONG_TIMEOUT);
+        let queue = Arc::clone(&server.queue);
+        let w4 = workers.pop().unwrap();
+        let w3 = workers.pop().unwrap();
+        let batch_1_submitted = AtomicBool::new(false);
+        let batch_0_finished = AtomicBool::new(false);
+        let started = Instant::now();
+        let mut submit_calls = 0usize;
+
+        std::thread::scope(|s| {
+            let h012: Vec<_> = workers
+                .into_iter()
+                .enumerate()
+                .map(|(i, worker)| s.spawn(move || worker.infer(0, i + 1)))
+                .collect();
+            let h3 = s.spawn(|| {
+                let worker = w3;
+                wait_until_in_flight(&queue, 3);
+                worker.infer(0, 98)
+            });
+            let h4 = s.spawn(|| {
+                let worker = w4;
+                while {
+                    let s = queue.state.lock().unwrap();
+                    s.in_flight_workers < 3 || s.total_pending() < 1
+                } {
+                    std::thread::yield_now();
+                }
+                worker.infer(0, 99)
+            });
+
+            server.serve_all_pipelined(
+                |_, reqs| {
+                    let idx = submit_calls;
+                    submit_calls += 1;
+                    if idx == 1 {
+                        assert_eq!(reqs.len(), 2);
+                        assert!(!batch_0_finished.load(Ordering::Acquire));
+                        batch_1_submitted.store(true, Ordering::Release);
+                    }
+                    (idx, reqs.to_vec())
+                },
+                |(idx, reqs)| {
+                    if idx == 0 {
+                        assert!(batch_1_submitted.load(Ordering::Acquire));
+                        batch_0_finished.store(true, Ordering::Release);
+                    }
+                    reqs.into_iter().map(|x| x + 10).collect()
+                },
+            );
+
+            for (i, h) in h012.into_iter().enumerate() {
+                assert_eq!(h.join().unwrap(), Ok(i + 11));
+            }
+            assert_eq!(h3.join().unwrap(), Ok(108));
+            assert_eq!(h4.join().unwrap(), Ok(109));
+        });
+
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(submit_calls, 2);
+    }
+
+    #[test]
+    fn test_pipelined_mid_flight_worker_drop_and_timeout() {
+        // Case 1: Free worker drops while batch 0 is parked -> free_workers becomes 0 -> immediate finish.
+        let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 3, 2, LONG_TIMEOUT);
+        let queue = Arc::clone(&server.queue);
+        let w2 = workers.pop().unwrap();
+        let started = Instant::now();
+
+        std::thread::scope(|s| {
+            let h01: Vec<_> = workers
+                .into_iter()
+                .enumerate()
+                .map(|(i, worker)| s.spawn(move || worker.infer(0, i + 1)))
+                .collect();
+            let h2 = s.spawn(|| {
+                let worker = w2;
+                wait_until_in_flight(&queue, 2);
+                drop(worker);
+            });
+
+            server.serve_all_pipelined(
+                |_, reqs| reqs.to_vec(),
+                |reqs| reqs.into_iter().map(|x| x + 5).collect(),
+            );
+
+            for (i, h) in h01.into_iter().enumerate() {
+                assert_eq!(h.join().unwrap(), Ok(i + 6));
+            }
+            h2.join().unwrap();
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Case 2: Free worker drops leaving total_pending >= free_workers -> immediate submit(1) before finish(0).
+        let (mut server, mut workers) = BatchQueue::<usize, usize>::channel(1, 4, 2, LONG_TIMEOUT);
+        let queue = Arc::clone(&server.queue);
+        let w3 = workers.pop().unwrap();
+        let w2 = workers.pop().unwrap();
+        let allow_rest = Barrier::new(3);
+        let batch_1_submitted = AtomicBool::new(false);
+        let started = Instant::now();
+        let mut submit_calls = 0usize;
+
+        std::thread::scope(|s| {
+            let h01: Vec<_> = workers
+                .into_iter()
+                .enumerate()
+                .map(|(i, worker)| s.spawn(move || worker.infer(0, i + 1)))
+                .collect();
+            let h2 = s.spawn(|| {
+                let worker = w2;
+                allow_rest.wait();
+                worker.infer(0, 20)
+            });
+            let h3 = s.spawn(|| {
+                let worker = w3;
+                allow_rest.wait();
+                while {
+                    let s = queue.state.lock().unwrap();
+                    s.in_flight_workers < 2 || s.total_pending() < 1
+                } {
+                    std::thread::yield_now();
+                }
+                drop(worker);
+            });
+
+            server.serve_all_pipelined(
+                |_, reqs| {
+                    let idx = submit_calls;
+                    submit_calls += 1;
+                    if idx == 0 {
+                        allow_rest.wait();
+                    } else if idx == 1 {
+                        assert_eq!(reqs, &[20]);
+                        batch_1_submitted.store(true, Ordering::Release);
+                    }
+                    (idx, reqs.to_vec())
+                },
+                |(idx, reqs)| {
+                    if idx == 0 {
+                        assert!(batch_1_submitted.load(Ordering::Acquire));
+                    }
+                    reqs.into_iter().map(|x| x + 1).collect()
+                },
+            );
+
+            for (i, h) in h01.into_iter().enumerate() {
+                assert_eq!(h.join().unwrap(), Ok(i + 2));
+            }
+            assert_eq!(h2.join().unwrap(), Ok(21));
+            h3.join().unwrap();
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(submit_calls, 2);
+
+        // Case 3: Stalled free workers are bounded by flush_timeout so batch 0 finishes without deadlock.
+        let (mut server, mut workers) =
+            BatchQueue::<usize, usize>::channel(1, 4, 2, Duration::from_millis(20));
+        let stalled_workers = workers.split_off(2);
+        let release_stalled = Barrier::new(4);
+        let started = Instant::now();
+
+        std::thread::scope(|s| {
+            let h01: Vec<_> = workers
+                .into_iter()
+                .enumerate()
+                .map(|(i, worker)| {
+                    let release_stalled = &release_stalled;
+                    s.spawn(move || {
+                        let res = worker.infer(0, i + 1);
+                        release_stalled.wait();
+                        res
+                    })
+                })
+                .collect();
+            let h23: Vec<_> = stalled_workers
+                .into_iter()
+                .map(|worker| {
+                    let release_stalled = &release_stalled;
+                    s.spawn(move || {
+                        release_stalled.wait();
+                        drop(worker);
+                    })
+                })
+                .collect();
+
+            server.serve_all_pipelined(
+                |_, reqs| reqs.to_vec(),
+                |reqs| reqs.into_iter().map(|x| x * 3).collect(),
+            );
+
+            for (i, h) in h01.into_iter().enumerate() {
+                assert_eq!(h.join().unwrap(), Ok((i + 1) * 3));
+            }
+            for h in h23 {
+                h.join().unwrap();
+            }
+        });
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
